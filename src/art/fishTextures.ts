@@ -71,7 +71,8 @@ export function ensureFishTextures(
 
   for (const species of FISH_SPECIES) {
     const swimKey = getFishSwimTextureKey(species.id);
-    if (!hasLoadedExternalImage(scene, swimKey, failedKeys)) {
+    const hasExternalSwim = hasLoadedExternalImage(scene, swimKey, failedKeys);
+    if (!hasExternalSwim) {
       if (scene.textures.exists(swimKey)) {
         scene.textures.remove(swimKey);
       }
@@ -82,6 +83,8 @@ export function ensureFishTextures(
     const trophyKey = getFishTrophyTextureKey(species.id);
     if (hasLoadedExternalImage(scene, trophyKey, failedKeys)) {
       trophyPortraitMap.set(species.id, `assets/fish/${species.id}_trophy.png`);
+    } else if (hasExternalSwim) {
+      trophyPortraitMap.set(species.id, `assets/fish/${species.id}.png`);
     } else {
       const portraitCanvas = drawTrophyPortrait(species);
       trophyPortraitMap.set(species.id, portraitCanvas.toDataURL('image/png'));

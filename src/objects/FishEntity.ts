@@ -77,7 +77,7 @@ function lerpAngle(a: number, b: number, t: number): number {
  */
 export class FishEntity {
   /** Global turn style used by every fish (driven by the Physics Lab A/B tester). */
-  public static turnMode: TurnMode = 'INSTANT';
+  public static turnMode: TurnMode = 'TURN_FRAME';
 
   public readonly uid: string;
   public species: FishSpeciesConfig;

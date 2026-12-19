@@ -60,7 +60,7 @@ export class LabControls {
       waveAmp: initialSpecies.physics.cruiseWaveAmp,
       segments: initialSpecies.physics.segments,
       showSpine: false,
-      turnMode: 'INSTANT',
+      turnMode: 'TURN_FRAME',
     };
 
     const anchor = document.createElement('div');
