@@ -97,17 +97,17 @@ export class LabControls {
         <div class="lab-section">
           <div class="lab-label">
             <span>waveSpeed</span>
-            <span class="lab-val" data-val="waveSpeed">6.8</span>
+            <span class="lab-val" data-val="waveSpeed">4.2</span>
           </div>
-          <input class="lab-range" data-input="waveSpeed" type="range" min="0.5" max="24" step="0.1" />
+          <input class="lab-range" data-input="waveSpeed" type="range" min="0.5" max="16" step="0.1" />
         </div>
 
         <div class="lab-section">
           <div class="lab-label">
             <span>waveAmp</span>
-            <span class="lab-val" data-val="waveAmp">12</span>
+            <span class="lab-val" data-val="waveAmp">2.5</span>
           </div>
-          <input class="lab-range" data-input="waveAmp" type="range" min="0" max="65" step="1" />
+          <input class="lab-range" data-input="waveAmp" type="range" min="0" max="12" step="0.1" />
         </div>
 
         <div class="lab-section">
@@ -284,7 +284,7 @@ export class LabControls {
     this.waveSpeedVal.textContent = this.settings.waveSpeed.toFixed(1);
 
     this.waveAmpInput.value = String(this.settings.waveAmp);
-    this.waveAmpVal.textContent = `${Math.round(this.settings.waveAmp)}`;
+    this.waveAmpVal.textContent = this.settings.waveAmp.toFixed(1);
 
     this.segmentsInput.value = String(this.settings.segments);
     this.segmentsVal.textContent = `${Math.round(this.settings.segments)}`;

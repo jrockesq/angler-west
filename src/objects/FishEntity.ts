@@ -343,8 +343,8 @@ export class FishEntity {
     const ny = dyToAngler / dist;
 
     let desiredHeading = Math.atan2(dyToAngler, dxToAngler);
-    let waveSpeed = lerp(p.tiredWaveSpeed, p.cruiseWaveSpeed + 4, staminaRatio);
-    let waveAmp = lerp(p.tiredWaveAmp, p.cruiseWaveAmp + 5, staminaRatio);
+    let waveSpeed = lerp(p.tiredWaveSpeed, p.cruiseWaveSpeed + 1.5, staminaRatio);
+    let waveAmp = lerp(p.tiredWaveAmp, p.cruiseWaveAmp + 0.8, staminaRatio);
 
     if (this.state === 'HOOKED_SURGE') {
       this.headshakePhase += dt * 15;
@@ -399,7 +399,7 @@ export class FishEntity {
         const tiredBoost = this.state === 'TIRED' ? 1.32 : 1.0;
         this.x += nx * gearPullSpeed * tiredBoost * dt;
         this.y += ny * gearPullSpeed * tiredBoost * dt;
-        waveSpeed += 2.2;
+        waveSpeed += 1.0;
       } else {
         // Gentle idle drift
         this.y += Math.sin(this.wavePhase * 0.4) * 14 * dt;
@@ -535,8 +535,8 @@ export class FishEntity {
         facingSignal = toLureX;
         targetPitch = Math.atan2(toLureY, Math.max(Math.abs(toLureX), 30));
 
-        waveSpeed = p.inspectWaveSpeed + (this.dartOffset > 2 ? 9.0 : 0);
-        waveAmp = p.inspectWaveAmp + (this.dartOffset > 2 ? 12.0 : 0);
+        waveSpeed = p.inspectWaveSpeed + (this.dartOffset > 2 ? 3.0 : 0);
+        waveAmp = p.inspectWaveAmp + (this.dartOffset > 2 ? 0.8 : 0);
 
         if (dist < 46) {
           this.nibbleTimer -= ctx.dt;
@@ -694,8 +694,8 @@ export class FishEntity {
 
     if (state === 'INSPECT') {
       targetPitch = Math.sin(this.wavePhase * 0.45) * 0.05;
-      waveSpeed = lab?.waveSpeed ?? p.inspectWaveSpeed + (this.dartOffset > 2 ? 8 : 0);
-      waveAmp = lab?.waveAmp ?? p.inspectWaveAmp + (this.dartOffset > 2 ? 10 : 0);
+      waveSpeed = lab?.waveSpeed ?? p.inspectWaveSpeed + (this.dartOffset > 2 ? 3 : 0);
+      waveAmp = lab?.waveAmp ?? p.inspectWaveAmp + (this.dartOffset > 2 ? 0.8 : 0);
     } else if (state === 'HOOKED_SURGE') {
       targetPitch = Math.sin(this.wavePhase * 0.65) * 0.3;
       targetY = baseY + Math.sin(this.wavePhase * 0.7) * 10;
@@ -793,6 +793,11 @@ export class FishEntity {
     // Scale amplitude into texture-space units so Grok PNGs of any resolution behave identically
     const ampTex = waveAmp / Math.max(0.05, this.baseScale);
 
+    // Side-view foreshortening: a real fish wags left/right (toward/away from camera), so the
+    // back segments compress slightly along X at peak tail displacement instead of relying
+    // purely on Y motion. 2%-5% scaled by amplitude; disabled when amplitude is ~0.
+    const maxShorten = waveAmp > 0.01 ? clamp(0.01 + waveAmp * 0.008, 0.02, 0.05) : 0;
+
     // Anchor snout at local (0, 0)
     this.localPoints[n - 1].x = 0;
     this.localPoints[n - 1].y = 0;
@@ -804,11 +809,12 @@ export class FishEntity {
       const idx = n - 1 - k;
       const t = k / (n - 1); // 0 = snout/head, 1 = tail
       const mask = t * t; // head-anchored quadratic envelope
-      const targetY =
-        Math.sin(this.wavePhase - t * waveCycles * Math.PI * 2) * ampTex * mask;
+      const wave = Math.sin(this.wavePhase - t * waveCycles * Math.PI * 2);
+      const targetY = wave * ampTex * mask;
 
       const dy = clamp(targetY - prevY, -ds * 0.85, ds * 0.85);
-      const dx = Math.sqrt(Math.max(1, ds * ds - dy * dy));
+      const shorten = 1 - maxShorten * mask * wave * wave;
+      const dx = Math.sqrt(Math.max(1, ds * ds - dy * dy)) * shorten;
 
       curX -= dx;
       prevY += dy;
