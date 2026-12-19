@@ -214,8 +214,10 @@ export class LakeScene extends Phaser.Scene {
     this.labControls = new LabControls(uiRoot, {
       onChange: (settings) => this.handleLabChange(settings),
       onTriggerNibble: () => this.handleLabTriggerNibble(),
+      onForceTurn: () => this.handleLabForceTurn(),
     });
     this.labSettings = this.labControls.getSettings();
+    FishEntity.turnMode = this.labSettings.turnMode;
   }
 
   private bindInput(): void {
@@ -419,6 +421,7 @@ export class LakeScene extends Phaser.Scene {
 
   private handleLabChange(settings: LabSettings): void {
     this.labSettings = settings;
+    FishEntity.turnMode = settings.turnMode;
 
     if (settings.previewMode) {
       this.ensurePreviewFish(settings.speciesId);
@@ -446,6 +449,26 @@ export class LakeScene extends Phaser.Scene {
       if (this.phase === 'IDLE') {
         this.shopHud.setPrompt('Click water or press Space to Cast');
       }
+    }
+  }
+
+  private handleLabForceTurn(): void {
+    if (this.labSettings.previewMode) {
+      this.ensurePreviewFish(this.labSettings.speciesId);
+      this.previewFish?.forceTurn();
+      return;
+    }
+    // Live fish: the hooked / inspecting fish if any, otherwise every fish of the selected species
+    if (this.hookedFish) {
+      this.hookedFish.forceTurn();
+      return;
+    }
+    if (this.inspectingFish) {
+      this.inspectingFish.forceTurn();
+      return;
+    }
+    for (const f of this.fishes) {
+      if (f.species.id === this.labSettings.speciesId) f.forceTurn();
     }
   }
 

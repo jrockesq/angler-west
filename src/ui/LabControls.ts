@@ -3,6 +3,7 @@ import {
   FISH_SPECIES_MAP,
   type FishBehaviorState,
   type FishSpeciesId,
+  type TurnMode,
 } from '../data/fishData';
 
 export interface LabSettings {
@@ -14,11 +15,13 @@ export interface LabSettings {
   waveAmp: number;
   segments: number;
   showSpine: boolean;
+  turnMode: TurnMode;
 }
 
 export interface LabCallbacks {
   onChange: (settings: LabSettings) => void;
   onTriggerNibble: () => void;
+  onForceTurn: () => void;
 }
 
 export class LabControls {
@@ -37,6 +40,8 @@ export class LabControls {
   private readonly segmentsVal: HTMLSpanElement;
   private readonly spineCheck: HTMLInputElement;
   private readonly resetBtn: HTMLButtonElement;
+  private readonly turnSelect: HTMLSelectElement;
+  private readonly forceTurnBtn: HTMLButtonElement;
 
   private readonly settings: LabSettings;
   private readonly callbacks: LabCallbacks;
@@ -55,6 +60,7 @@ export class LabControls {
       waveAmp: initialSpecies.physics.cruiseWaveAmp,
       segments: initialSpecies.physics.segments,
       showSpine: false,
+      turnMode: 'INSTANT',
     };
 
     const anchor = document.createElement('div');
@@ -123,6 +129,16 @@ export class LabControls {
           <span>Show Rope Spine & Mouth Anchor</span>
         </label>
 
+        <div class="lab-section">
+          <label class="lab-label" for="lab-turn"><span>Turn Style (A/B)</span></label>
+          <select id="lab-turn" class="lab-select">
+            <option value="INSTANT">Instant</option>
+            <option value="SMOOTH_SQUASH">Smooth Squash</option>
+            <option value="TURN_FRAME">3/4 Turn Frame</option>
+          </select>
+          <button type="button" class="aw-btn" data-action="force-turn">Force Turn</button>
+        </div>
+
         <button type="button" class="aw-btn" data-action="reset">Reset Species Defaults</button>
       </div>
     `;
@@ -141,6 +157,8 @@ export class LabControls {
     this.segmentsVal = anchor.querySelector('[data-val="segments"]')!;
     this.spineCheck = anchor.querySelector('[data-input="showSpine"]')!;
     this.resetBtn = anchor.querySelector('[data-action="reset"]')!;
+    this.turnSelect = anchor.querySelector('#lab-turn')!;
+    this.forceTurnBtn = anchor.querySelector('[data-action="force-turn"]')!;
 
     for (const species of FISH_SPECIES) {
       const opt = document.createElement('option');
@@ -240,6 +258,15 @@ export class LabControls {
       this.emit();
     });
 
+    this.turnSelect.addEventListener('change', () => {
+      this.settings.turnMode = this.turnSelect.value as TurnMode;
+      this.emit();
+    });
+
+    this.forceTurnBtn.addEventListener('click', () => {
+      this.callbacks.onForceTurn();
+    });
+
     this.syncUI();
     container.appendChild(anchor);
   }
@@ -290,6 +317,7 @@ export class LabControls {
     this.segmentsVal.textContent = `${Math.round(this.settings.segments)}`;
 
     this.spineCheck.checked = this.settings.showSpine;
+    this.turnSelect.value = this.settings.turnMode;
     this.nibbleBtn.style.opacity = this.settings.state === 'INSPECT' ? '1' : '0.7';
   }
 

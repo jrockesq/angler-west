@@ -5,6 +5,11 @@ export function getFishSwimTextureKey(id: FishSpeciesId): string {
   return `fish_${id}`;
 }
 
+/** Optional 3/4 turn-frame sprite (public/assets/fish/<id>_turn.png). */
+export function getFishTurnTextureKey(id: FishSpeciesId): string {
+  return `fish_${id}_turn`;
+}
+
 export function getFishTrophyTextureKey(id: FishSpeciesId): string {
   return `trophy_${id}`;
 }
@@ -24,6 +29,8 @@ export function queueFishAssetOverrides(scene: Phaser.Scene): Set<string> {
 
   for (const species of FISH_SPECIES) {
     scene.load.image(getFishSwimTextureKey(species.id), `assets/fish/${species.id}.png`);
+    // Optional 3/4 turn frame: silently ignored when the PNG is missing
+    scene.load.image(getFishTurnTextureKey(species.id), `assets/fish/${species.id}_turn.png`);
     scene.load.image(
       getFishTrophyTextureKey(species.id),
       `assets/fish/${species.id}_trophy.png`
@@ -78,6 +85,14 @@ export function ensureFishTextures(
     } else {
       const portraitCanvas = drawTrophyPortrait(species);
       trophyPortraitMap.set(species.id, portraitCanvas.toDataURL('image/png'));
+    }
+  }
+
+  // Drop any optional turn texture that failed to load / decode so lookups stay clean
+  for (const species of FISH_SPECIES) {
+    const turnKey = getFishTurnTextureKey(species.id);
+    if (scene.textures.exists(turnKey) && !hasLoadedExternalImage(scene, turnKey, failedKeys)) {
+      scene.textures.remove(turnKey);
     }
   }
 

@@ -8,6 +8,9 @@ export type FishZoneId = 'reeds' | 'shallow_mid' | 'dropoff' | 'deep_basin';
 
 export type FishBehaviorState = 'CRUISE' | 'INSPECT' | 'HOOKED_SURGE' | 'TIRED';
 
+/** How a fish visually turns around when its facing changes (A/B tested in the Physics Lab). */
+export type TurnMode = 'INSTANT' | 'SMOOTH_SQUASH' | 'TURN_FRAME';
+
 export type FightStyle = 'balanced' | 'headshake' | 'deep_dive' | 'long_run';
 
 export interface FishPhysicsParams {

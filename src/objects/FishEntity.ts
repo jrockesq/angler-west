@@ -1,10 +1,12 @@
 import Phaser from 'phaser';
 import {
   getFishSwimTextureKey,
+  getFishTurnTextureKey,
 } from '../art/fishTextures';
 import {
   type FishBehaviorState,
   type FishSpeciesConfig,
+  type TurnMode,
 } from '../data/fishData';
 
 export interface FishLabOverride {
@@ -38,6 +40,15 @@ const MAX_PITCH_FREE = (22 * Math.PI) / 180; // CRUISE / INSPECT
 const MAX_PITCH_FIGHT = (40 * Math.PI) / 180; // HOOKED_SURGE / TIRED / fighting
 const FACING_DEADZONE = 15; // px/s (signal units) before a fish is allowed to flip facing
 
+/** Total duration of a SMOOTH_SQUASH / TURN_FRAME turn (seconds). */
+const TURN_DURATION = 0.22;
+/** The 3/4 turn sprite is shown for the middle ~130ms of the 220ms turn. */
+const TURN_FRAME_DURATION = 0.13;
+const TURN_FRAME_START = (TURN_DURATION - TURN_FRAME_DURATION) / 2 / TURN_DURATION;
+const TURN_FRAME_END = 1 - TURN_FRAME_START;
+/** Peak forward drift speed (px/s) while pivoting, so the fish moves through the turn. */
+const TURN_DRIFT_SPEED = 62;
+
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
 }
@@ -65,6 +76,9 @@ function lerpAngle(a: number, b: number, t: number): number {
  *    always pivot directly around the fish's mouth point.
  */
 export class FishEntity {
+  /** Global turn style used by every fish (driven by the Physics Lab A/B tester). */
+  public static turnMode: TurnMode = 'INSTANT';
+
   public readonly uid: string;
   public species: FishSpeciesConfig;
   public rope: Phaser.GameObjects.Rope;
@@ -103,8 +117,20 @@ export class FishEntity {
   private currentSpeed = 0;
   private vx = 0;
   private vy = 0;
-  /** Smoothed horizontal mirror factor (+1 right ... -1 left) used for a quick turn-around squash. */
+  /** Smoothed horizontal mirror factor (+1 right ... -1 left) used for the turn tween. */
   private turnScale = 1;
+  // Turn tween state (SMOOTH_SQUASH / TURN_FRAME)
+  private turnActive = false;
+  private turnT = 0;
+  private turnFrom: 1 | -1 = 1;
+  private turnBend = 0;
+  private facingLock = 0;
+  private scene: Phaser.Scene;
+  private turnImage: Phaser.GameObjects.Image | null = null;
+  private turnBadge: Phaser.GameObjects.Text | null = null;
+  private externalVisible = true;
+  private externalAlpha = 1;
+  private ropeDepth = 12;
   /** Cached tail offset from the mouth (world px) for floor/surface clearance. */
   private tailDx = 0;
   private tailDy = 0;
@@ -141,6 +167,8 @@ export class FishEntity {
     depth = 12
   ) {
     this.uid = `${species.id}_${Math.random().toString(36).slice(2, 9)}`;
+    this.scene = scene;
+    this.ropeDepth = depth;
     this.species = species;
     this.x = x;
     this.y = y;
@@ -211,11 +239,147 @@ export class FishEntity {
   }
 
   public setVisible(visible: boolean): void {
-    this.rope.setVisible(visible);
+    this.externalVisible = visible;
+    this.rope.setVisible(visible && !this.turnFrameShowing);
+    if (!visible) {
+      this.turnImage?.setVisible(false);
+      this.turnBadge?.setVisible(false);
+    }
   }
 
   public setAlpha(alpha: number): void {
+    this.externalAlpha = alpha;
     this.rope.setAlpha(alpha);
+    this.turnImage?.setAlpha(alpha);
+  }
+
+  /**
+   * Forces an on-demand turn so the active Turn Style can be inspected in the Lab.
+   * Free-swimming fish also get their velocity reversed so they keep going the new way.
+   */
+  public forceTurn(): void {
+    const to: 1 | -1 = this.facing > 0 ? -1 : 1;
+    this.beginTurn(to);
+    this.facingLock = 1.1;
+    if (!this.isPreviewFish && this.state === 'CRUISE') {
+      this.vx = to * Math.max(Math.abs(this.vx), this.species.physics.cruiseSpeed * 0.6);
+      this.targetX = clamp(this.x + to * 180, 240, 1250);
+      this.patrolTimer = 3;
+    }
+  }
+
+  private turnFrameShowing = false;
+
+  private hasTurnTexture(): boolean {
+    const key = getFishTurnTextureKey(this.species.id);
+    if (!this.scene.textures.exists(key)) return false;
+    const src = this.scene.textures.get(key).getSourceImage() as HTMLImageElement | HTMLCanvasElement;
+    return !!src && ((src as HTMLImageElement).naturalWidth ?? src.width ?? 0) > 2;
+  }
+
+  private beginTurn(to: 1 | -1): void {
+    if (to === this.facing) return;
+    const from = this.facing;
+    this.facing = to;
+
+    if (FishEntity.turnMode === 'INSTANT') {
+      this.turnActive = false;
+      this.turnScale = to;
+      return;
+    }
+
+    if (this.turnActive && this.turnFrom === to) {
+      // Reversal mid-turn: play the tween backwards from the current visual state
+      this.turnT = Math.max(0, TURN_DURATION - this.turnT);
+    } else {
+      this.turnT = 0;
+    }
+    this.turnFrom = from;
+    this.turnActive = true;
+  }
+
+  /** Advances the turn tween and returns tween progress (0..1), or -1 when idle. */
+  private advanceTurn(dt: number): number {
+    if (FishEntity.turnMode === 'INSTANT' && this.turnActive) {
+      // Mode switched mid-turn: finish immediately
+      this.turnActive = false;
+    }
+    if (!this.turnActive) {
+      this.turnScale = this.facing;
+      this.turnBend = 0;
+      return -1;
+    }
+
+    this.turnT += dt;
+    const u = Math.min(1, this.turnT / TURN_DURATION);
+    const eased = u * u * (3 - 2 * u);
+    // +1 -> 0.18 -> 0 -> -0.18 -> -1 (cosine ease through the foreshortened middle)
+    this.turnScale = this.turnFrom * Math.cos(Math.PI * eased);
+
+    // Brief tail sweep bend + small forward drift into the new facing
+    const pulse = Math.sin(Math.PI * u);
+    this.turnBend = this.turnFrom * pulse * Math.min(10, this.worldLengthPx * 0.06);
+    this.x += this.facing * TURN_DRIFT_SPEED * pulse * dt;
+
+    if (u >= 1) {
+      this.turnActive = false;
+      this.turnScale = this.facing;
+      this.turnBend = 0;
+      return -1;
+    }
+    return u;
+  }
+
+  /** Shows / hides the optional 3/4 turn sprite (or a Lab placeholder badge) for the middle of a turn. */
+  private updateTurnFrame(u: number, rotSign: number): void {
+    const inWindow =
+      FishEntity.turnMode === 'TURN_FRAME' && u >= TURN_FRAME_START && u <= TURN_FRAME_END;
+    const hasTex = inWindow && this.hasTurnTexture();
+    this.turnFrameShowing = hasTex;
+
+    this.rope.setVisible(this.externalVisible && !hasTex);
+
+    if (hasTex) {
+      const key = getFishTurnTextureKey(this.species.id);
+      if (!this.turnImage) {
+        this.turnImage = this.scene.add.image(this.x, this.y, key);
+        this.turnImage.setDepth(this.ropeDepth);
+      }
+      if (this.turnImage.texture.key !== key) this.turnImage.setTexture(key);
+      const frame = this.turnImage.frame;
+      const s = this.worldLengthPx / Math.max(1, frame.width);
+      // Snout sits at the sprite's right edge (same framing as the swim sprite); mirror for leftward turns
+      const toRight = this.facing > 0;
+      this.turnImage.setFlipX(!toRight);
+      this.turnImage.setOrigin(toRight ? 1 : 0, 0.5);
+      this.turnImage.setPosition(this.x, this.y);
+      this.turnImage.setScale(s, s);
+      this.turnImage.setRotation(rotSign * this.pitch);
+      this.turnImage.setAlpha(this.externalAlpha);
+      this.turnImage.setVisible(this.externalVisible);
+    } else {
+      this.turnImage?.setVisible(false);
+    }
+
+    // Placeholder badge so the swap timing is still visible in Lab Preview without art
+    const showBadge = inWindow && !hasTex && this.isPreviewFish && this.externalVisible;
+    if (showBadge && !this.turnBadge) {
+      this.turnBadge = this.scene.add
+        .text(0, 0, '3/4 TURN FRAME', {
+          fontFamily: 'Inter, system-ui, sans-serif',
+          fontSize: '12px',
+          fontStyle: 'bold',
+          color: '#14202b',
+          backgroundColor: '#f2cb77',
+          padding: { x: 6, y: 3 },
+        })
+        .setOrigin(0.5, 1)
+        .setDepth(40);
+    }
+    if (this.turnBadge) {
+      this.turnBadge.setVisible(showBadge);
+      if (showBadge) this.turnBadge.setPosition(this.x - this.facing * this.worldLengthPx * 0.4, this.y - 46);
+    }
   }
 
   public getStaminaPct(): number {
@@ -720,7 +884,7 @@ export class FishEntity {
       ctx.dt,
       waveSpeed,
       waveAmp,
-      100,
+      this.facing * 100,
       targetPitch,
       maxPitch,
       ctx.debugGraphics,
@@ -743,11 +907,14 @@ export class FishEntity {
     debugGraphics?: Phaser.GameObjects.Graphics | null,
     showSpine = false
   ): void {
-    // Horizontal hysteresis / deadzone: only flip when clearly moving the other way
-    if (Math.abs(facingSignal) > FACING_DEADZONE) {
+    // Horizontal hysteresis / deadzone: only flip when clearly moving the other way.
+    // A short lock after Force Turn keeps signal-driven logic from instantly reverting it.
+    if (this.facingLock > 0) {
+      this.facingLock = Math.max(0, this.facingLock - dt);
+    } else if (Math.abs(facingSignal) > FACING_DEADZONE) {
       const wanted: 1 | -1 = facingSignal >= 0 ? 1 : -1;
       if (wanted !== this.facing) {
-        this.facing = wanted;
+        this.beginTurn(wanted);
       }
     }
 
@@ -759,10 +926,9 @@ export class FishEntity {
       maxPitch
     );
 
-    // Quick turn-around squash instead of rotating the body
-    this.turnScale = lerp(this.turnScale, this.facing, Math.min(1, dt * 9));
-    if (Math.abs(this.turnScale - this.facing) < 0.02) this.turnScale = this.facing;
-    const mirror = Math.abs(this.turnScale) < 0.08 ? 0.08 * this.facing : this.turnScale;
+    // Turn style: INSTANT mirror, or tweened foreshortened pivot (optionally with a 3/4 frame)
+    const turnU = this.advanceTurn(dt);
+    const mirror = Math.abs(this.turnScale) < 0.04 ? 0.04 * (this.turnScale >= 0 ? 1 : -1) : this.turnScale;
     const rotSign = this.turnScale >= 0 ? 1 : -1;
 
     this.rope.setPosition(this.x, this.y);
@@ -772,6 +938,7 @@ export class FishEntity {
 
     this.updateSpineWave(dt, waveSpeed, waveAmp);
     this.cacheTailOffset();
+    this.updateTurnFrame(turnU, this.facing);
 
     if (showSpine && debugGraphics) {
       this.drawSpineDebug(debugGraphics);
@@ -792,6 +959,8 @@ export class FishEntity {
     const waveCycles = this.species.physics.waveCycles;
     // Scale amplitude into texture-space units so Grok PNGs of any resolution behave identically
     const ampTex = waveAmp / Math.max(0.05, this.baseScale);
+    // Transient tail-sweep bend injected during SMOOTH_SQUASH / TURN_FRAME turns
+    const bendTex = this.turnBend / Math.max(0.05, this.baseScale);
 
     // Side-view foreshortening: a real fish wags left/right (toward/away from camera), so the
     // back segments compress slightly along X at peak tail displacement instead of relying
@@ -810,7 +979,7 @@ export class FishEntity {
       const t = k / (n - 1); // 0 = snout/head, 1 = tail
       const mask = t * t; // head-anchored quadratic envelope
       const wave = Math.sin(this.wavePhase - t * waveCycles * Math.PI * 2);
-      const targetY = wave * ampTex * mask;
+      const targetY = wave * ampTex * mask + bendTex * mask;
 
       const dy = clamp(targetY - prevY, -ds * 0.85, ds * 0.85);
       const shorten = 1 - maxShorten * mask * wave * wave;
@@ -866,6 +1035,8 @@ export class FishEntity {
   }
 
   public destroy(): void {
+    this.turnImage?.destroy();
+    this.turnBadge?.destroy();
     this.rope.destroy();
   }
 }
