@@ -1,12 +1,31 @@
 import * as THREE from 'three';
 
-interface RiseRing {
+const MAX_RINGS = 48;
+const MAX_DROPLETS = 160;
+
+const DOCK_PILINGS: ReadonlyArray<readonly [number, number]> = [
+  [-1.95, 14.5], [1.95, 14.5],
+  [-1.95, 19.5], [1.95, 19.5],
+  [-1.95, 24.5], [1.95, 24.5],
+  [-1.95, 29.5], [1.95, 29.5],
+];
+
+const REED_CLUSTERS: ReadonlyArray<readonly [number, number]> = [
+  [-6.5, 18], [-10.5, 19.5], [-14.5, 16.5], [-19, 14], [-25, 11],
+  [7.8, 18.5], [12.5, 17.5], [17.5, 15.5], [23, 12.5], [28, 9],
+  [-34, 6], [34, 4], [-42, -6], [42, -8],
+];
+
+interface RingSlot {
+  active: boolean;
   mesh: THREE.Mesh;
   mat: THREE.MeshBasicMaterial;
   age: number;
+  delay: number;
   maxAge: number;
   startR: number;
   endR: number;
+  baseOpacity: number;
 }
 
 interface ShadowTell {
@@ -18,13 +37,17 @@ interface ShadowTell {
   maxAge: number;
 }
 
-interface SprayDrop {
-  mesh: THREE.Mesh;
+interface DropletSlot {
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
   vx: number;
   vy: number;
   vz: number;
   age: number;
   maxAge: number;
+  size: number;
 }
 
 interface ReedItem {
@@ -64,13 +87,20 @@ export class LakeWorld {
 
   private waterMaterial!: THREE.ShaderMaterial;
   private elapsed = 0;
-  private ringGeo!: THREE.RingGeometry;
-  private dropGeo!: THREE.SphereGeometry;
   private shadowTex!: THREE.CanvasTexture;
+  private ringTex!: THREE.CanvasTexture;
 
-  private rings: RiseRing[] = [];
+  private ringPool: RingSlot[] = [];
+  private ringCursor = 0;
   private shadows: ShadowTell[] = [];
-  private sprays: SprayDrop[] = [];
+
+  private droplets: DropletSlot[] = [];
+  private dropletCursor = 0;
+  private dropletPosAttr!: THREE.BufferAttribute;
+  private dropletSizeAttr!: THREE.BufferAttribute;
+  private dropletAlphaAttr!: THREE.BufferAttribute;
+  private dropletPoints!: THREE.Points;
+
   private reeds: ReedItem[] = [];
   private lilyPads: Array<{ mesh: THREE.Mesh; phase: number; baseY: number }> = [];
 
@@ -86,11 +116,8 @@ export class LakeWorld {
     scene.background = this.fogColor.clone();
     scene.fog = new THREE.FogExp2(this.fogColor.getHex(), this.fogDensity);
 
-    this.ringGeo = new THREE.RingGeometry(0.84, 1.0, 28);
-    this.ringGeo.rotateX(-Math.PI / 2);
-
-    this.dropGeo = new THREE.SphereGeometry(0.08, 6, 5);
     this.shadowTex = this.createSoftShadowTexture();
+    this.ringTex = this.createConcentricRingTexture();
 
     this.buildLights(scene);
     this.buildTerrain();
@@ -99,6 +126,7 @@ export class LakeWorld {
     this.buildMountains();
     this.buildPinesAndBoulders();
     this.buildReedsAndLilyPads();
+    this.buildWaterFxPools();
 
     scene.add(this.group);
   }
@@ -313,12 +341,39 @@ export class LakeWorld {
 
     const pos = geo.attributes.position as THREE.BufferAttribute;
     const depths = new Float32Array(pos.count);
+    const foam = new Float32Array(pos.count);
     for (let i = 0; i < pos.count; i++) {
-      depths[i] = this.getWaterDepthFt(pos.getX(i), pos.getZ(i));
+      const vx = pos.getX(i);
+      const vz = pos.getZ(i);
+      const d = this.getWaterDepthFt(vx, vz);
+      depths[i] = d;
+
+      // Shoreline foam mask
+      let f = 1.0 - smoothstep(0.25, 3.0, d);
+      // Dock piling foam collars
+      for (let p = 0; p < DOCK_PILINGS.length; p++) {
+        const dx = vx - DOCK_PILINGS[p][0];
+        const dz = vz - DOCK_PILINGS[p][1];
+        const dist = Math.hypot(dx, dz);
+        if (dist < 1.65) {
+          f = Math.max(f, 1.0 - smoothstep(0.2, 1.65, dist));
+        }
+      }
+      // Subtle reed cluster foam halos
+      for (let r = 0; r < REED_CLUSTERS.length; r++) {
+        const dx = vx - REED_CLUSTERS[r][0];
+        const dz = vz - REED_CLUSTERS[r][1];
+        const dist = Math.hypot(dx, dz);
+        if (dist < 2.8) {
+          f = Math.max(f, (1.0 - smoothstep(0.4, 2.8, dist)) * 0.62);
+        }
+      }
+      foam[i] = clamp(f, 0, 1);
     }
     geo.setAttribute('aDepth', new THREE.BufferAttribute(depths, 1));
+    geo.setAttribute('aFoam', new THREE.BufferAttribute(foam, 1));
 
-    // Opaque, hazy, reflective depth-based water shader (NO X-ray underwater view)
+    // Single-pass opaque alpine water ShaderMaterial (60 FPS Chromebook-friendly, zero planar render targets)
     this.waterMaterial = new THREE.ShaderMaterial({
       transparent: false,
       depthWrite: true,
@@ -330,14 +385,17 @@ export class LakeWorld {
         uShallowColor: { value: new THREE.Color(0x4d7d6e) }, // Olive-teal (~10ft)
         uMidColor: { value: new THREE.Color(0x2a6878) }, // Mid-shelf teal (~20ft)
         uDropColor: { value: new THREE.Color(0x1c4357) }, // Drop-off slate (~35ft)
-        uDeepColor: { value: new THREE.Color(0x0f2436) }, // Deep basin dark indigo (~60ft)
-        uSkyColor: { value: new THREE.Color(0xc2dce9) },
-        uSunColor: { value: new THREE.Color(0xfff1c9) },
+        uDeepColor: { value: new THREE.Color(0x0d2136) }, // Deep basin dark navy (~60ft)
+        uSkyColor: { value: new THREE.Color(0xa6cde3) },
+        uHorizonColor: { value: new THREE.Color(0xe5dfd0) }, // Warm sunlit mountain horizon tint
+        uSunColor: { value: new THREE.Color(0xfff4d4) },
       },
       vertexShader: /* glsl */ `
         attribute float aDepth;
+        attribute float aFoam;
         uniform float uTime;
         varying float vDepth;
+        varying float vFoam;
         varying vec3 vWorldPos;
         varying float vFogDepth;
 
@@ -351,6 +409,7 @@ export class LakeWorld {
           vec4 worldPos = modelMatrix * vec4(p, 1.0);
           vWorldPos = worldPos.xyz;
           vDepth = aDepth;
+          vFoam = aFoam;
 
           vec4 mvPos = viewMatrix * worldPos;
           vFogDepth = -mvPos.z;
@@ -367,44 +426,86 @@ export class LakeWorld {
         uniform vec3 uDropColor;
         uniform vec3 uDeepColor;
         uniform vec3 uSkyColor;
+        uniform vec3 uHorizonColor;
         uniform vec3 uSunColor;
 
         varying float vDepth;
+        varying float vFoam;
         varying vec3 vWorldPos;
         varying float vFogDepth;
 
+        // Cheap dual-harmonic ripple derivative helper for organic shimmering normals
+        vec3 evalRippleLayer(vec2 p, float t) {
+          float w1 = sin(p.x * 1.05 + sin(p.y * 0.55 + t * 0.7) * 0.65 + t * 1.45);
+          float w2 = sin(p.y * 1.38 - cos(p.x * 0.62 - t * 0.6) * 0.55 - t * 1.18);
+          float w3 = cos((p.x + p.y) * 1.95 + t * 1.85);
+          float h = (w1 + w2) * 0.35 + w3 * 0.30;
+          float dx = cos(p.x * 1.05 + t * 1.45) * 0.042 - sin((p.x + p.y) * 1.95 + t * 1.85) * 0.026;
+          float dz = cos(p.y * 1.38 - t * 1.18) * 0.042 - sin((p.x + p.y) * 1.95 + t * 1.85) * 0.024;
+          return vec3(dx, h, dz);
+        }
+
         void main() {
-          // Depth color ramp matching Angler West zones
-          vec3 col = mix(uShallowColor, uMidColor, smoothstep(4.0, 20.0, vDepth));
-          col = mix(col, uDropColor, smoothstep(20.0, 36.0, vDepth));
-          col = mix(col, uDeepColor, smoothstep(36.0, 58.0, vDepth));
+          vec2 wp = vWorldPos.xz;
 
-          // Animated pseudo-normal from overlapping ripples
-          vec2 uv = vWorldPos.xz;
-          float nx = cos(uv.x * 0.65 + uTime * 1.2) * 0.045 +
-                     sin(uv.y * 0.9 - uTime * 0.95) * 0.035 +
-                     cos((uv.x - uv.y) * 1.35 + uTime * 1.65) * 0.022;
-          float nz = sin(uv.y * 0.6 + uTime * 1.1) * 0.045 +
-                     cos(uv.x * 0.85 + uTime * 0.85) * 0.035 +
-                     sin((uv.x + uv.y) * 1.4 - uTime * 1.5) * 0.022;
-          vec3 N = normalize(vec3(nx, 1.0, nz));
+          // Broad moving cloud shadow & wind-gust streaks across open water
+          vec2 gustUv = wp * 0.026 + vec2(uTime * 0.042, uTime * 0.028);
+          float gustBand = sin(gustUv.x * 3.1 + sin(gustUv.y * 2.2) * 1.3) *
+                           cos(gustUv.y * 2.6 - uTime * 0.035);
+          float windCalm = 0.5 + 0.5 * gustBand;
+          float gustMask = smoothstep(3.0, 18.0, vDepth);
 
-          // Schlick Fresnel sky reflection gives opaque hazy alpine sheen
+          // Dual-layer angled ripples scrolling in opposite directions
+          mat2 rotA = mat2(0.84, -0.54, 0.54, 0.84);
+          mat2 rotB = mat2(0.58,  0.81, -0.81, 0.58);
+          vec2 uvA = rotA * (wp * 0.62) + vec2(uTime * 0.32, -uTime * 0.18);
+          vec2 uvB = rotB * (wp * 0.94) + vec2(-uTime * 0.24, uTime * 0.29);
+
+          vec3 layerA = evalRippleLayer(uvA, uTime);
+          vec3 layerB = evalRippleLayer(uvB, -uTime * 0.88);
+          float rippleStrength = mix(0.68, 1.25, windCalm);
+          float rippleCrest = clamp(0.5 + (layerA.y + layerB.y) * 0.52, 0.0, 1.0);
+
+          vec3 N = normalize(vec3(
+            (layerA.x + layerB.x) * rippleStrength,
+            1.0,
+            (layerA.z + layerB.z) * rippleStrength
+          ));
+
+          // Rich depth-based bathymetry palette (olive-teal -> teal -> slate -> deep navy)
+          vec3 col = mix(uShallowColor, uMidColor, smoothstep(4.0, 19.0, vDepth));
+          col = mix(col, uDropColor, smoothstep(19.0, 35.0, vDepth));
+          col = mix(col, uDeepColor, smoothstep(35.0, 58.0, vDepth));
+
+          // Broad subtle cloud / wind contrast patches in deeper open water
+          col *= 1.0 + (gustBand * 0.09) * gustMask;
+
+          // Subtle light boost on ripple crests for mountain water clarity feel
+          col += vec3(0.03, 0.06, 0.07) * smoothstep(0.55, 0.98, rippleCrest) * gustMask;
+
+          // Improved Schlick Fresnel: grazing angles reflect warm horizon & alpine sky
           vec3 V = normalize(cameraPosition - vWorldPos);
-          float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.4);
-          col = mix(col, uSkyColor, clamp(fresnel * 0.62 + 0.08, 0.0, 0.68));
+          float ndotv = max(dot(N, V), 0.0);
+          float fresnel = pow(1.0 - ndotv, 3.6);
+          float horizonMix = clamp(pow(1.0 - ndotv, 1.45), 0.0, 1.0);
+          vec3 reflColor = mix(uSkyColor, uHorizonColor, horizonMix * 0.58);
+          col = mix(col, reflColor, clamp(fresnel * 0.72 + 0.05, 0.0, 0.78));
 
-          // Subtle directional sun shimmer glints
+          // Broken sun-glint specular sparkle path stretching toward the sun
           vec3 H = normalize(uSunDir + V);
-          float spec = pow(max(dot(N, H), 0.0), 72.0);
-          float sparkle = smoothstep(0.62, 0.92, sin(uv.x * 2.1 + uTime * 1.9) * cos(uv.y * 1.9 - uTime * 1.6));
-          col += uSunColor * (spec * 0.65 + spec * sparkle * 0.45);
+          float ndoth = max(dot(N, H), 0.0);
+          float crispGlint = pow(ndoth, 165.0) * (0.45 + 0.85 * smoothstep(0.45, 0.85, rippleCrest));
+          float glitterPath = pow(ndoth, 34.0) * smoothstep(0.32, 0.82, rippleCrest) * 0.58;
+          col += uSunColor * (crispGlint * 1.15 + glitterPath);
 
-          // Soft pale shoreline foam edge
-          float shoreFoam = (1.0 - smoothstep(0.15, 2.1, vDepth)) * 0.28;
-          col = mix(col, vec3(0.86, 0.93, 0.90), shoreFoam);
+          // Animated lapping foam along shallow shoreline, reeds, and dock pilings
+          float lapWave = 0.5 + 0.5 * sin(vDepth * 5.2 - uTime * 2.5 + rippleCrest * 3.6);
+          float shoreEdge = (1.0 - smoothstep(0.15, 1.85, vDepth));
+          float foamBand = clamp(vFoam * (0.38 + 0.52 * lapWave) + shoreEdge * 0.35 * lapWave, 0.0, 1.0);
+          float foamMask = smoothstep(0.34, 0.72, foamBand) * smoothstep(0.0, 0.12, vDepth + 0.08);
+          col = mix(col, vec3(0.90, 0.95, 0.94), foamMask * 0.58);
 
-          // Match scene exponential distance fog
+          // Seamless exponential distance fog matching THREE.FogExp2
           float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
           col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
 
@@ -462,17 +563,15 @@ export class LakeWorld {
     // Vertical wooden pilings into water + bollards
     const pileGeo = new THREE.CylinderGeometry(0.2, 0.23, 6.2, 7);
     const capGeo = new THREE.CylinderGeometry(0.23, 0.23, 0.18, 7);
-    for (const pz of [14.5, 19.5, 24.5, 29.5]) {
-      for (const px of [-1.95, 1.95]) {
-        const pile = new THREE.Mesh(pileGeo, darkWoodMat);
-        pile.position.set(px, -1.75, pz);
-        pile.castShadow = true;
-        dockGroup.add(pile);
+    for (const [px, pz] of DOCK_PILINGS) {
+      const pile = new THREE.Mesh(pileGeo, darkWoodMat);
+      pile.position.set(px, -1.75, pz);
+      pile.castShadow = true;
+      dockGroup.add(pile);
 
-        const cap = new THREE.Mesh(capGeo, woodMat);
-        cap.position.set(px, 1.38, pz);
-        dockGroup.add(cap);
-      }
+      const cap = new THREE.Mesh(capGeo, woodMat);
+      cap.position.set(px, 1.38, pz);
+      dockGroup.add(cap);
     }
 
     this.group.add(dockGroup);
@@ -596,15 +695,8 @@ export class LakeWorld {
     const headGeo = new THREE.CylinderGeometry(0.09, 0.09, 0.42, 6);
     const padGeo = new THREE.CylinderGeometry(0.65, 0.65, 0.06, 9, 1, false, 0.22, Math.PI * 2 - 0.44);
 
-    // Reed clusters along the shallow cove flanking both sides of the dock
-    const clusters: Array<[number, number]> = [
-      [-6.5, 18], [-10.5, 19.5], [-14.5, 16.5], [-19, 14], [-25, 11],
-      [7.8, 18.5], [12.5, 17.5], [17.5, 15.5], [23, 12.5], [28, 9],
-      [-34, 6], [34, 4], [-42, -6], [42, -8],
-    ];
-
-    for (let c = 0; c < clusters.length; c++) {
-      const [cx, cz] = clusters[c];
+    for (let c = 0; c < REED_CLUSTERS.length; c++) {
+      const [cx, cz] = REED_CLUSTERS[c];
       for (let i = 0; i < 6; i++) {
         const ox = Math.cos(i * 1.1 + c) * (0.9 + (i % 3) * 0.5);
         const oz = Math.sin(i * 1.3 + c) * (0.8 + (i % 2) * 0.5);
@@ -665,53 +757,177 @@ export class LakeWorld {
     return new THREE.CanvasTexture(c);
   }
 
+  private createConcentricRingTexture(): THREE.CanvasTexture {
+    const c = document.createElement('canvas');
+    c.width = 128;
+    c.height = 128;
+    const ctx = c.getContext('2d')!;
+    // Outer crisp ripple ring
+    ctx.beginPath();
+    ctx.arc(64, 64, 52, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.lineWidth = 4.2;
+    ctx.stroke();
+    // Subtle inner concentric echo ring
+    ctx.beginPath();
+    ctx.arc(64, 64, 34, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(230, 248, 255, 0.52)';
+    ctx.lineWidth = 2.6;
+    ctx.stroke();
+    return new THREE.CanvasTexture(c);
+  }
+
+  /** Pre-allocates pooled ring decals and single-draw-call droplet Points (zero GC per frame). */
+  private buildWaterFxPools(): void {
+    const ringGeo = new THREE.PlaneGeometry(2, 2);
+    ringGeo.rotateX(-Math.PI / 2);
+
+    for (let i = 0; i < MAX_RINGS; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        map: this.ringTex,
+        color: 0xf0fbff,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(ringGeo, mat);
+      mesh.visible = false;
+      this.group.add(mesh);
+      this.ringPool.push({
+        active: false,
+        mesh,
+        mat,
+        age: 0,
+        delay: 0,
+        maxAge: 1,
+        startR: 0.2,
+        endR: 2.0,
+        baseOpacity: 0.8,
+      });
+    }
+
+    // Pooled droplet particle system (1 draw call!)
+    const positions = new Float32Array(MAX_DROPLETS * 3);
+    const sizes = new Float32Array(MAX_DROPLETS);
+    const alphas = new Float32Array(MAX_DROPLETS);
+
+    for (let i = 0; i < MAX_DROPLETS; i++) {
+      this.droplets.push({
+        active: false,
+        x: 0,
+        y: -100,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        age: 0,
+        maxAge: 0.5,
+        size: 10,
+      });
+      positions[i * 3 + 1] = -100;
+    }
+
+    const pGeo = new THREE.BufferGeometry();
+    this.dropletPosAttr = new THREE.BufferAttribute(positions, 3);
+    this.dropletSizeAttr = new THREE.BufferAttribute(sizes, 1);
+    this.dropletAlphaAttr = new THREE.BufferAttribute(alphas, 1);
+    pGeo.setAttribute('position', this.dropletPosAttr);
+    pGeo.setAttribute('aSize', this.dropletSizeAttr);
+    pGeo.setAttribute('aAlpha', this.dropletAlphaAttr);
+
+    const pMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      vertexShader: /* glsl */ `
+        attribute float aSize;
+        attribute float aAlpha;
+        varying float vAlpha;
+        void main() {
+          vAlpha = aAlpha;
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = aSize * (28.0 / max(1.0, -mvPos.z));
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying float vAlpha;
+        void main() {
+          if (vAlpha <= 0.01) discard;
+          vec2 uv = gl_PointCoord - vec2(0.5);
+          float d = length(uv);
+          if (d > 0.5) discard;
+          float soft = smoothstep(0.5, 0.08, d);
+          gl_FragColor = vec4(0.92, 0.98, 1.0, soft * vAlpha);
+        }
+      `,
+    });
+
+    this.dropletPoints = new THREE.Points(pGeo, pMat);
+    this.dropletPoints.frustumCulled = false;
+    this.group.add(this.dropletPoints);
+  }
+
   /* ==========================================================================
-     DIEGETIC SURFACE TELLS & FX
+     DIEGETIC SURFACE TELLS & POOLED ZERO-GC FX
      ========================================================================== */
 
-  public spawnSplashRing(x: number, z: number, maxRadius = 2.4, color = 0xe8f6fa): void {
-    const mat = new THREE.MeshBasicMaterial({
-      color,
-      transparent: true,
-      opacity: 0.72,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(this.ringGeo, mat);
-    mesh.position.set(x, 0.055, z);
-    mesh.scale.setScalar(0.22);
-    this.group.add(mesh);
+  private activateRingSlot(
+    x: number,
+    z: number,
+    startR: number,
+    endR: number,
+    color: number,
+    delay: number,
+    baseOpacity: number
+  ): void {
+    const slot = this.ringPool[this.ringCursor];
+    this.ringCursor = (this.ringCursor + 1) % MAX_RINGS;
 
-    this.rings.push({
-      mesh,
-      mat,
-      age: 0,
-      maxAge: 1.05 + maxRadius * 0.16,
-      startR: 0.22,
-      endR: maxRadius,
-    });
+    slot.active = true;
+    slot.age = 0;
+    slot.delay = delay;
+    slot.maxAge = 1.05 + endR * 0.16;
+    slot.startR = startR;
+    slot.endR = endR;
+    slot.baseOpacity = baseOpacity;
+    slot.mat.color.setHex(color);
+    slot.mat.opacity = 0;
+    slot.mesh.position.set(x, 0.06, z);
+    slot.mesh.scale.setScalar(startR);
+    slot.mesh.visible = delay <= 0;
+  }
+
+  public spawnSplashRing(
+    x: number,
+    z: number,
+    maxRadius = 2.4,
+    color = 0xeefaff,
+    doubleRing = maxRadius >= 2.8
+  ): void {
+    this.activateRingSlot(x, z, 0.22, maxRadius, color, 0, 0.8);
+    if (doubleRing) {
+      this.activateRingSlot(x, z, 0.18, maxRadius * 0.72, 0xffffff, 0.14, 0.68);
+    }
   }
 
   public spawnWaterSpray(x: number, z: number, count = 8, power = 1.0): void {
-    const mat = new THREE.MeshBasicMaterial({
-      color: 0xf4fbff,
-      transparent: true,
-      opacity: 0.9,
-    });
     for (let i = 0; i < count; i++) {
-      const ang = (i / count) * Math.PI * 2 + Math.random() * 0.45;
-      const spd = (1.6 + Math.random() * 2.2) * power;
-      const mesh = new THREE.Mesh(this.dropGeo, mat);
-      mesh.position.set(x, 0.12, z);
-      this.group.add(mesh);
-      this.sprays.push({
-        mesh,
-        vx: Math.cos(ang) * spd,
-        vy: (3.2 + Math.random() * 2.8) * power,
-        vz: Math.sin(ang) * spd,
-        age: 0,
-        maxAge: 0.48 + Math.random() * 0.24,
-      });
+      const slot = this.droplets[this.dropletCursor];
+      this.dropletCursor = (this.dropletCursor + 1) % MAX_DROPLETS;
+
+      const ang = (i / Math.max(1, count)) * Math.PI * 2 + Math.random() * 0.55;
+      const spd = (1.6 + Math.random() * 2.5) * power;
+      slot.active = true;
+      slot.x = x + Math.cos(ang) * 0.12;
+      slot.y = 0.14;
+      slot.z = z + Math.sin(ang) * 0.12;
+      slot.vx = Math.cos(ang) * spd;
+      slot.vy = (3.4 + Math.random() * 3.0) * power;
+      slot.vz = Math.sin(ang) * spd;
+      slot.age = 0;
+      slot.maxAge = 0.48 + Math.random() * 0.26;
+      slot.size = (5.5 + Math.random() * 4.5) * Math.min(1.4, 0.75 + power * 0.35);
     }
   }
 
@@ -787,20 +1003,25 @@ export class LakeWorld {
       this.spawnAmbientShadow();
     }
 
-    // Update active rise/splash rings
-    for (let i = this.rings.length - 1; i >= 0; i--) {
-      const r = this.rings[i];
+    // Update pooled concentric rise/splash rings
+    for (let i = 0; i < MAX_RINGS; i++) {
+      const r = this.ringPool[i];
+      if (!r.active) continue;
+      if (r.delay > 0) {
+        r.delay -= dt;
+        if (r.delay <= 0) r.mesh.visible = true;
+        continue;
+      }
       r.age += dt;
       const t = r.age / r.maxAge;
       if (t >= 1) {
-        this.group.remove(r.mesh);
-        r.mat.dispose();
-        this.rings.splice(i, 1);
+        r.active = false;
+        r.mesh.visible = false;
         continue;
       }
       const ease = 1 - Math.pow(1 - t, 2);
       r.mesh.scale.setScalar(THREE.MathUtils.lerp(r.startR, r.endR, ease));
-      r.mat.opacity = 0.72 * (1 - t);
+      r.mat.opacity = r.baseOpacity * (1 - t);
     }
 
     // Update gliding blurred shadow tells
@@ -821,20 +1042,32 @@ export class LakeWorld {
       s.mat.opacity = fade * 0.24;
     }
 
-    // Update spray droplets
-    for (let i = this.sprays.length - 1; i >= 0; i--) {
-      const d = this.sprays[i];
+    // Update pooled droplet particles (single Points GPU upload)
+    let dirty = false;
+    for (let i = 0; i < MAX_DROPLETS; i++) {
+      const d = this.droplets[i];
+      if (!d.active) continue;
+      dirty = true;
       d.age += dt;
-      if (d.age >= d.maxAge || d.mesh.position.y < -0.1) {
-        this.group.remove(d.mesh);
-        this.sprays.splice(i, 1);
+      if (d.age >= d.maxAge || d.y < -0.1) {
+        d.active = false;
+        this.dropletAlphaAttr.setX(i, 0);
+        this.dropletPosAttr.setXYZ(i, 0, -100, 0);
         continue;
       }
-      d.vy -= 11.5 * dt;
-      d.mesh.position.x += d.vx * dt;
-      d.mesh.position.y += d.vy * dt;
-      d.mesh.position.z += d.vz * dt;
-      d.mesh.scale.setScalar(1 - (d.age / d.maxAge) * 0.65);
+      d.vy -= 11.8 * dt;
+      d.x += d.vx * dt;
+      d.y += d.vy * dt;
+      d.z += d.vz * dt;
+      const t = d.age / d.maxAge;
+      this.dropletPosAttr.setXYZ(i, d.x, d.y, d.z);
+      this.dropletSizeAttr.setX(i, d.size * (1 - t * 0.45));
+      this.dropletAlphaAttr.setX(i, 0.92 * (1 - t * t));
+    }
+    if (dirty) {
+      this.dropletPosAttr.needsUpdate = true;
+      this.dropletSizeAttr.needsUpdate = true;
+      this.dropletAlphaAttr.needsUpdate = true;
     }
   }
 }

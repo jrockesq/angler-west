@@ -567,7 +567,8 @@ export class FishingLoop {
       this.fishSplashTimer -= dt;
       if (this.fishSplashTimer <= 0) {
         this.fishSplashTimer = 0.22;
-        this.world.spawnSplashRing(this.fishWorldPos.x, this.fishWorldPos.z, 2.2, 0xeefaff);
+        this.world.spawnSplashRing(this.fishWorldPos.x, this.fishWorldPos.z, 2.35, 0xeefaff);
+        this.world.spawnWaterSpray(this.fishWorldPos.x, this.fishWorldPos.z, 5, 0.72);
         this.soundFx.playSurgeSplash();
       }
     } else if (this.isHoldingCastOrReel) {
