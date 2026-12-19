@@ -105,6 +105,7 @@ export class FishEntity {
   public maxStamina: number;
 
   private texWidth = 512;
+  private texHeight = 220;
   private baseScale = 0.22;
   private segmentCount: number;
   private localPoints: Vec2[] = [];
@@ -191,6 +192,7 @@ export class FishEntity {
     const texKey = getFishSwimTextureKey(species.id);
     const frame = scene.textures.getFrame(texKey);
     this.texWidth = Math.max(64, frame ? frame.width : 512);
+    this.texHeight = Math.max(32, frame ? frame.height : 220);
     this.baseScale = this.worldLengthPx / this.texWidth;
 
     this.initLocalPoints(this.segmentCount);
@@ -212,6 +214,7 @@ export class FishEntity {
     this.rope.setTexture(texKey);
     const frame = scene.textures.getFrame(texKey);
     this.texWidth = Math.max(64, frame ? frame.width : 512);
+    this.texHeight = Math.max(32, frame ? frame.height : 220);
     this.baseScale = this.worldLengthPx / this.texWidth;
     this.rope.setScale(this.baseScale, this.baseScale);
     this.setSegmentCount(species.physics.segments);
@@ -347,14 +350,25 @@ export class FishEntity {
       }
       if (this.turnImage.texture.key !== key) this.turnImage.setTexture(key);
       const frame = this.turnImage.frame;
-      const s = this.worldLengthPx / Math.max(1, frame.width);
-      // Snout sits at the sprite's right edge (same framing as the swim sprite); mirror for leftward turns
+      // Fit the 3/4 turn sprite uniformly inside a foreshortened box proportional to the active Rope bounds
+      const swimWorldW = this.worldLengthPx;
+      const swimWorldH = this.texHeight * this.baseScale;
+      const maxW = swimWorldW * 0.78;
+      const maxH = swimWorldH * 1.32;
+      const s = Math.min(maxW / Math.max(1, frame.width), maxH / Math.max(1, frame.height));
+
+      // Align center pivot with the Rope body's current center during the 130ms mid-turn swap
+      const rot = rotSign * this.pitch;
+      const centerOffset = -this.turnScale * (this.worldLengthPx * 0.5);
+      const cx = this.x + centerOffset * Math.cos(rot);
+      const cy = this.y + centerOffset * Math.sin(rot);
+
       const toRight = this.facing > 0;
       this.turnImage.setFlipX(!toRight);
-      this.turnImage.setOrigin(toRight ? 1 : 0, 0.5);
-      this.turnImage.setPosition(this.x, this.y);
+      this.turnImage.setOrigin(0.5, 0.5);
+      this.turnImage.setPosition(cx, cy);
       this.turnImage.setScale(s, s);
-      this.turnImage.setRotation(rotSign * this.pitch);
+      this.turnImage.setRotation(rot);
       this.turnImage.setAlpha(this.externalAlpha);
       this.turnImage.setVisible(this.externalVisible);
     } else {
