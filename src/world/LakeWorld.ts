@@ -161,6 +161,18 @@ export class LakeWorld {
     return h < 0 ? Math.min(68, -h * 2.4) : 0;
   }
 
+  /** Matches the water shader vertex displacement so boats bob accurately on visible ripples. */
+  public getWaveHeight(x: number, z: number): number {
+    const depth = this.getWaterDepthFt(x, z);
+    const waveScale = smoothstep(0.0, 8.0, depth);
+    return (
+      (Math.sin(x * 0.28 + this.elapsed * 1.35) * 0.055 +
+        Math.cos(z * 0.24 - this.elapsed * 1.05) * 0.045 +
+        Math.sin((x + z) * 0.16 + this.elapsed * 0.85) * 0.03) *
+      waveScale
+    );
+  }
+
   public getZoneLabel(depthFt: number): string {
     if (depthFt < 15) return 'Reeds (Shallow)';
     if (depthFt < 28) return 'Mid-Shelf';

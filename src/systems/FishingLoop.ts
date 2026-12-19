@@ -76,6 +76,7 @@ export class FishingLoop {
   // State machine variables
   private chargePower = 0;
   private chargeDir = 1;
+  private castReleasePulse = 0;
   private castStart = new THREE.Vector3();
   private castTarget = new THREE.Vector3();
   private castProgress = 0;
@@ -280,7 +281,9 @@ export class FishingLoop {
     this.lineMesh.visible = false;
     this.currentSpecies = null;
     this.currentSpecimen = null;
+    this.castReleasePulse = 0;
     this.player.setRodBend(0, 0, 0);
+    this.player.setCastPose(0, 0);
   }
 
   private releaseCast(): void {
@@ -303,6 +306,7 @@ export class FishingLoop {
     this.bobberGroup.visible = true;
     this.lineMesh.visible = true;
     this.state = 'CASTING';
+    this.castReleasePulse = 1.0;
     this.soundFx.playCast();
   }
 
@@ -366,6 +370,8 @@ export class FishingLoop {
   public update(dt: number): void {
     this.elapsed += dt;
     this.rodTwitch = Math.max(0, this.rodTwitch - dt * 2.8);
+    this.castReleasePulse = Math.max(0, this.castReleasePulse - dt * 3.6);
+    this.player.setCastPose(this.state === 'CHARGING' ? this.chargePower : 0, this.castReleasePulse);
 
     switch (this.state) {
       case 'CHARGING': {

@@ -1,10 +1,21 @@
 import * as THREE from 'three';
 import type { LakeWorld } from './LakeWorld';
+import {
+  buildAnglerModel,
+  buildKayakModel,
+  updateRodFlex,
+  type AnglerRig,
+  type KayakRig,
+} from './PlayerModels';
 
 export type PlayerMode = 'WALK' | 'KAYAK';
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
 }
 
 function lerpAngle(a: number, b: number, t: number): number {
@@ -15,16 +26,20 @@ function lerpAngle(a: number, b: number, t: number): number {
 }
 
 /**
- * Over-the-shoulder angler, orange kayak with bicycle-model turning physics,
- * dynamic bending 3D fishing rod, and GTA / Animal-Crossing-style chase camera.
+ * Over-the-shoulder articulated angler, sit-on-top orange kayak with bicycle-model
+ * turning physics, dynamic flexing rod with casting back-swing/follow-through,
+ * wave-synced bobbing, V-wake ribbons, and chase camera.
  *
  * Forward direction for yaw = 0 is -Z (straight down the dock toward the deep basin).
  */
 export class PlayerController {
   public mode: PlayerMode = 'WALK';
 
-  public readonly anglerGroup = new THREE.Group();
-  public readonly kayakGroup = new THREE.Group();
+  public readonly anglerGroup: THREE.Group;
+  public readonly kayakGroup: THREE.Group;
+
+  private readonly anglerRig: AnglerRig;
+  private readonly kayakRig: KayakRig;
 
   public position = new THREE.Vector3(0, 0.85, 19.5);
   public yaw = 0; // 0 = facing -Z (north out over the lake)
@@ -46,18 +61,15 @@ export class PlayerController {
   private kayakSpeed = 0;
   private kayakSteer = 0;
   private wakeTimer = 0;
+  private paddlePhase = 0;
   private readonly kayakWheelbase = 3.2;
 
-  // Character animation parts
-  private legL!: THREE.Mesh;
-  private legR!: THREE.Mesh;
-  private armR!: THREE.Mesh;
-  private paddleGroup!: THREE.Group;
-  private rodLine!: THREE.Line;
-  private rodTipLocal = new THREE.Vector3(0.45, 2.55, -2.15);
+  // Rod & casting animation state
   private rodBend = 0;
   private rodLateral = 0;
   private rodShake = 0;
+  private castCharge = 0;
+  private castRelease = 0;
   private walkPhase = 0;
   private elapsed = 0;
 
@@ -74,8 +86,10 @@ export class PlayerController {
     this.kayakPos.set(spot.x, 0, spot.z);
     this.kayakYaw = 0;
 
-    this.buildAngler();
-    this.buildKayak();
+    this.anglerRig = buildAnglerModel();
+    this.kayakRig = buildKayakModel();
+    this.anglerGroup = this.anglerRig.root;
+    this.kayakGroup = this.kayakRig.root;
 
     this.position.set(0, world.getWalkHeight(0, 19.5), 19.5);
     this.anglerGroup.position.copy(this.position);
@@ -85,143 +99,6 @@ export class PlayerController {
     scene.add(this.kayakGroup);
 
     this.bindInput();
-  }
-
-  private buildAngler(): void {
-    const ink = 0x1a232b;
-    const jacketMat = new THREE.MeshStandardMaterial({ color: 0xc84f3c, roughness: 0.72, flatShading: true });
-    const pantsMat = new THREE.MeshStandardMaterial({ color: 0x2d4354, roughness: 0.85, flatShading: true });
-    const skinMat = new THREE.MeshStandardMaterial({ color: 0xefc7a0, roughness: 0.78, flatShading: true });
-    const hatMat = new THREE.MeshStandardMaterial({ color: 0x8e6b43, roughness: 0.88, flatShading: true });
-    const bootMat = new THREE.MeshStandardMaterial({ color: ink, roughness: 0.9, flatShading: true });
-
-    // Legs
-    const legGeo = new THREE.BoxGeometry(0.24, 0.76, 0.24);
-    this.legL = new THREE.Mesh(legGeo, pantsMat);
-    this.legL.position.set(-0.16, 0.38, 0);
-    this.legL.castShadow = true;
-    this.anglerGroup.add(this.legL);
-
-    this.legR = new THREE.Mesh(legGeo, pantsMat);
-    this.legR.position.set(0.16, 0.38, 0);
-    this.legR.castShadow = true;
-    this.anglerGroup.add(this.legR);
-
-    // Boots
-    const bootGeo = new THREE.BoxGeometry(0.26, 0.14, 0.34);
-    const bootL = new THREE.Mesh(bootGeo, bootMat);
-    bootL.position.set(0, -0.34, -0.05);
-    this.legL.add(bootL);
-    const bootR = new THREE.Mesh(bootGeo, bootMat);
-    bootR.position.set(0, -0.34, -0.05);
-    this.legR.add(bootR);
-
-    // Torso (red-rust field jacket)
-    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.82, 0.4), jacketMat);
-    torso.position.y = 1.15;
-    torso.castShadow = true;
-    this.anglerGroup.add(torso);
-
-    // Arms
-    const armGeo = new THREE.BoxGeometry(0.2, 0.62, 0.2);
-    const armL = new THREE.Mesh(armGeo, jacketMat);
-    armL.position.set(-0.44, 1.16, -0.04);
-    armL.rotation.x = 0.22;
-    this.anglerGroup.add(armL);
-
-    this.armR = new THREE.Mesh(armGeo, jacketMat);
-    this.armR.position.set(0.44, 1.16, -0.18);
-    this.armR.rotation.x = 0.85;
-    this.anglerGroup.add(this.armR);
-
-    // Head
-    const head = new THREE.Mesh(new THREE.DodecahedronGeometry(0.29, 0), skinMat);
-    head.position.y = 1.82;
-    head.castShadow = true;
-    this.anglerGroup.add(head);
-
-    // Western sun hat
-    const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.54, 0.56, 0.08, 8), hatMat);
-    brim.position.y = 2.02;
-    brim.castShadow = true;
-    this.anglerGroup.add(brim);
-
-    const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.3, 0.28, 7), hatMat);
-    crown.position.y = 2.18;
-    crown.castShadow = true;
-    this.anglerGroup.add(crown);
-
-    // Dynamic 7-point flexing 3D fishing rod
-    const rodPts: THREE.Vector3[] = [];
-    for (let i = 0; i < 7; i++) rodPts.push(new THREE.Vector3());
-    const rodGeo = new THREE.BufferGeometry().setFromPoints(rodPts);
-    const rodMat = new THREE.LineBasicMaterial({ color: 0x3b2c1d, linewidth: 2 });
-    this.rodLine = new THREE.Line(rodGeo, rodMat);
-    this.anglerGroup.add(this.rodLine);
-
-    this.updateRodGeometry();
-  }
-
-  private buildKayak(): void {
-    const orangeMat = new THREE.MeshStandardMaterial({ color: 0xe36b2c, roughness: 0.58, flatShading: true });
-    const stripeMat = new THREE.MeshStandardMaterial({ color: 0xf4c759, roughness: 0.65, flatShading: true });
-    const hullDark = new THREE.MeshStandardMaterial({ color: 0x26323c, roughness: 0.88, flatShading: true });
-
-    // Main hull
-    const body = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.42, 3.2), orangeMat);
-    body.position.y = 0.14;
-    body.castShadow = true;
-    body.receiveShadow = true;
-    this.kayakGroup.add(body);
-
-    // Pointed bow (-Z) and stern (+Z)
-    const bowGeo = new THREE.ConeGeometry(0.68, 1.35, 4);
-    bowGeo.rotateX(-Math.PI / 2);
-    bowGeo.rotateZ(Math.PI / 4);
-    const bow = new THREE.Mesh(bowGeo, orangeMat);
-    bow.scale.set(1.15, 0.46, 1.0);
-    bow.position.set(0, 0.14, -2.25);
-    bow.castShadow = true;
-    this.kayakGroup.add(bow);
-
-    const stern = new THREE.Mesh(bowGeo, orangeMat);
-    stern.rotation.y = Math.PI;
-    stern.scale.set(1.12, 0.44, 0.9);
-    stern.position.set(0, 0.14, 2.2);
-    stern.castShadow = true;
-    this.kayakGroup.add(stern);
-
-    // Yellow racing stripe along top
-    const stripe = new THREE.Mesh(new THREE.BoxGeometry(1.16, 0.08, 2.85), stripeMat);
-    stripe.position.y = 0.34;
-    this.kayakGroup.add(stripe);
-
-    // Recessed dark cockpit seat
-    const cockpit = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.14, 1.35), hullDark);
-    cockpit.position.set(0, 0.36, 0.1);
-    this.kayakGroup.add(cockpit);
-
-    // Double-blade kayak paddle
-    this.paddleGroup = new THREE.Group();
-    const shaft = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.035, 0.035, 2.75, 6),
-      new THREE.MeshStandardMaterial({ color: 0x3b444b, roughness: 0.6 })
-    );
-    shaft.rotation.z = Math.PI / 2;
-    this.paddleGroup.add(shaft);
-
-    const bladeGeo = new THREE.BoxGeometry(0.48, 0.22, 0.04);
-    const bladeMat = new THREE.MeshStandardMaterial({ color: 0xf4c759, roughness: 0.55 });
-    const bL = new THREE.Mesh(bladeGeo, bladeMat);
-    bL.position.x = -1.45;
-    this.paddleGroup.add(bL);
-    const bR = new THREE.Mesh(bladeGeo, bladeMat);
-    bR.position.x = 1.45;
-    bR.rotation.x = Math.PI / 3;
-    this.paddleGroup.add(bR);
-
-    this.paddleGroup.position.set(0, 0.72, -0.35);
-    this.kayakGroup.add(this.paddleGroup);
   }
 
   private bindInput(): void {
@@ -289,9 +166,14 @@ export class PlayerController {
     this.rodShake = shake;
   }
 
+  public setCastPose(charge01: number, releasePulse01: number): void {
+    this.castCharge = clamp(charge01, 0, 1);
+    this.castRelease = clamp(releasePulse01, 0, 1);
+  }
+
   public getRodTipWorldPosition(out = new THREE.Vector3()): THREE.Vector3 {
-    out.copy(this.rodTipLocal);
-    return this.anglerGroup.localToWorld(out);
+    out.copy(this.anglerRig.rodTipLocal);
+    return this.anglerRig.rodPivot.localToWorld(out);
   }
 
   public canBoardKayak(): boolean {
@@ -378,7 +260,7 @@ export class PlayerController {
       this.updateKayak(dt, movementLocked);
     }
 
-    this.updateRodGeometry();
+    updateRodFlex(this.anglerRig, this.rodBend, this.rodLateral, this.rodShake, this.elapsed);
     this.updateCamera(dt, focusPoint);
   }
 
@@ -393,12 +275,12 @@ export class PlayerController {
     }
 
     const len = Math.hypot(inX, inZ);
-    if (len > 0.01) {
+    const isMoving = len > 0.01;
+    if (isMoving) {
       inX /= len;
       inZ /= len;
       const cos = Math.cos(this.camYaw);
       const sin = Math.sin(this.camYaw);
-      // Camera-relative world movement
       const wx = inX * cos + inZ * sin;
       const wz = -inX * sin + inZ * cos;
 
@@ -418,7 +300,7 @@ export class PlayerController {
       const targetYaw = Math.atan2(-wx, -wz);
       this.yaw = lerpAngle(this.yaw, targetYaw, Math.min(1, dt * 11));
       this.speed = moveSpeed;
-      this.walkPhase += dt * 11.5;
+      this.walkPhase += dt * 10.5;
     } else {
       this.speed = 0;
       this.walkPhase *= Math.max(0, 1 - dt * 8);
@@ -428,25 +310,52 @@ export class PlayerController {
     this.anglerGroup.position.copy(this.position);
     this.anglerGroup.rotation.set(0, this.yaw, 0);
 
-    // Subtle leg stride
-    const swing = this.speed > 0.2 ? Math.sin(this.walkPhase) * 0.45 : 0;
-    this.legL.visible = true;
-    this.legR.visible = true;
-    this.legL.rotation.x = swing;
-    this.legR.rotation.x = -swing;
+    // Contact shadow visible & flat on dock/shore
+    this.anglerRig.contactShadow.visible = true;
 
-    // Docked kayak bobs softly in place
-    this.kayakGroup.position.set(
-      this.kayakPos.x,
-      Math.sin(this.elapsed * 1.9) * 0.045,
-      this.kayakPos.z
+    // Articulated legs + natural knee bend
+    this.anglerRig.leftHip.visible = true;
+    this.anglerRig.rightHip.visible = true;
+    const stride = isMoving ? Math.sin(this.walkPhase) : 0;
+    const liftL = isMoving ? Math.max(0, Math.cos(this.walkPhase)) : 0;
+    const liftR = isMoving ? Math.max(0, -Math.cos(this.walkPhase)) : 0;
+    this.anglerRig.leftHip.rotation.x = stride * 0.48;
+    this.anglerRig.rightHip.rotation.x = -stride * 0.48;
+    this.anglerRig.leftKnee.rotation.x = -liftL * 0.42;
+    this.anglerRig.rightKnee.rotation.x = -liftR * 0.42;
+
+    // Upper body bob + breathing sway + casting lean
+    const breath = Math.sin(this.elapsed * 2.1) * 0.016;
+    const walkBob = isMoving ? Math.abs(Math.sin(this.walkPhase)) * 0.065 : 0;
+    const castPitch = -this.castCharge * 0.24 + this.castRelease * 0.2;
+    this.anglerRig.bodyGroup.position.y = 0.84 + breath + walkBob;
+    this.anglerRig.bodyGroup.rotation.set(castPitch, 0, Math.sin(this.elapsed * 1.3) * 0.018);
+
+    // Natural head balance
+    this.anglerRig.headGroup.rotation.set(-castPitch * 0.45, Math.sin(this.elapsed * 0.9) * 0.05, 0);
+
+    // Arms hold fishing rod cleanly; right arm swings back on cast charge & snaps forward on release
+    const rodSwingX = this.castCharge * 0.82 - this.castRelease * 0.48;
+    this.anglerRig.rightShoulder.rotation.set(lerp(this.anglerRig.rightShoulder.rotation.x, 0.95 - rodSwingX, dt * 12), 0, -0.1);
+    this.anglerRig.rightForearm.rotation.set(0.35 + this.castCharge * 0.35, 0, 0);
+
+    const leftArmSwing = isMoving ? -stride * 0.32 : 0.14;
+    this.anglerRig.leftShoulder.rotation.set(0.38 + leftArmSwing, 0, 0.12);
+    this.anglerRig.leftForearm.rotation.set(0.32, 0, 0);
+
+    // Rod pivot tracks right hand + casting back-swing/follow-through
+    this.anglerRig.rodPivot.position.set(0.36, 0.38, -0.34);
+    this.anglerRig.rodPivot.rotation.set(
+      rodSwingX,
+      0,
+      this.rodLateral * -0.16
     );
-    this.kayakGroup.rotation.set(
-      Math.sin(this.elapsed * 1.3) * 0.02,
-      this.kayakYaw,
-      Math.cos(this.elapsed * 1.7) * 0.025
-    );
-    this.paddleGroup.rotation.set(0, 0, 0);
+
+    // Docked kayak bobs gently on actual surface waves
+    this.applyKayakWavePose(0);
+    this.kayakRig.paddlePivot.position.set(0, 0.92, -0.45);
+    this.kayakRig.paddlePivot.rotation.set(0.1, 0, 0);
+    this.kayakRig.wakeMat.opacity = 0;
   }
 
   private updateKayak(dt: number, movementLocked: boolean): void {
@@ -465,11 +374,9 @@ export class PlayerController {
 
     const accel = throttle > 0 ? 9.5 : throttle < 0 ? 5.2 : 0;
     this.kayakSpeed += throttle * accel * dt;
-    // Water drag
     this.kayakSpeed *= Math.max(0, 1 - dt * (throttle === 0 ? 1.55 : 0.72));
     this.kayakSpeed = clamp(this.kayakSpeed, -4.0, 10.6);
 
-    // Bicycle model turn rate + gentle paddle pivot when nearly stationary
     const bicycleRate = (this.kayakSpeed / this.kayakWheelbase) * Math.tan(this.kayakSteer) * 0.85;
     const pivotRate = Math.abs(this.kayakSpeed) < 1.2 ? this.kayakSteer * 1.25 : 0;
     this.kayakYaw += (bicycleRate + pivotRate) * dt;
@@ -483,77 +390,121 @@ export class PlayerController {
       this.kayakPos.x = nextX;
       this.kayakPos.z = nextZ;
     } else {
-      // Gentle bump off shore / dock pilings
       this.kayakSpeed *= -0.25;
     }
 
-    const bob = Math.sin(this.elapsed * 2.0) * 0.05;
-    this.kayakPos.y = bob;
-    this.position.copy(this.kayakPos);
     this.yaw = this.kayakYaw;
     this.speed = Math.abs(this.kayakSpeed);
 
-    // Sync kayak hull with subtle bank into turns
-    this.kayakGroup.position.copy(this.kayakPos);
-    this.kayakGroup.rotation.set(
-      Math.sin(this.elapsed * 1.4) * 0.025,
-      this.kayakYaw,
-      -this.kayakSteer * Math.min(1, Math.abs(this.kayakSpeed) / 7) * 0.14 + Math.cos(this.elapsed * 1.8) * 0.02
-    );
+    // Bank gently into bicycle-model arcs + match water wave height/pitch/roll
+    const bank = -this.kayakSteer * Math.min(1, this.speed / 7.0) * 0.16;
+    const waveY = this.applyKayakWavePose(bank);
+    this.position.set(this.kayakPos.x, waveY, this.kayakPos.z);
 
-    // Seat angler inside kayak cockpit
-    this.legL.visible = false;
-    this.legR.visible = false;
-    this.anglerGroup.position.set(this.kayakPos.x, bob - 0.36, this.kayakPos.z);
-    this.anglerGroup.rotation.set(0, this.kayakYaw, 0);
+    // Hide contact shadow & tuck legs inside cockpit
+    this.anglerRig.contactShadow.visible = false;
+    this.anglerRig.leftHip.visible = false;
+    this.anglerRig.rightHip.visible = false;
 
-    // Animate double-blade paddle while paddling
-    const isPaddling = Math.abs(throttle) > 0.1 || Math.abs(steerIn) > 0.1;
+    this.anglerGroup.position.set(this.kayakPos.x, waveY - 0.34, this.kayakPos.z);
+    this.anglerGroup.rotation.set(0, this.kayakYaw, bank * 0.65);
+
+    const breath = Math.sin(this.elapsed * 2.0) * 0.015;
+    const isPaddling = !movementLocked && (Math.abs(throttle) > 0.08 || Math.abs(steerIn) > 0.08);
+    const castPitch = -this.castCharge * 0.22 + this.castRelease * 0.18;
+
+    this.anglerRig.bodyGroup.position.y = 0.84 + breath;
+
     if (isPaddling) {
-      this.walkPhase += dt * 5.2;
-      this.paddleGroup.rotation.y = Math.sin(this.walkPhase) * 0.55;
-      this.paddleGroup.rotation.z = Math.cos(this.walkPhase) * 0.25;
+      // Smooth alternating paddle stroke proportional to thrust
+      const strokeDir = throttle < 0 ? -1 : 1;
+      const strokeRate = 2.6 + Math.min(3.8, this.speed * 0.4);
+      this.paddlePhase += dt * strokeRate * strokeDir;
+
+      const yawSwing = Math.sin(this.paddlePhase) * 0.56;
+      const dipTilt = Math.cos(this.paddlePhase) * 0.34;
+      this.kayakRig.paddlePivot.position.set(0, 0.96, -0.48);
+      this.kayakRig.paddlePivot.rotation.set(0.18, yawSwing, dipTilt);
+
+      // Subtle torso twist driving the paddle stroke
+      this.anglerRig.bodyGroup.rotation.set(0.1, yawSwing * 0.28, -dipTilt * 0.12);
+      this.anglerRig.headGroup.rotation.set(-0.06, -yawSwing * 0.18, 0);
+
+      // Shift arms forward onto paddle shaft grips
+      this.anglerRig.leftShoulder.rotation.set(0.95 + yawSwing * 0.32, 0.14, 0.22);
+      this.anglerRig.leftForearm.rotation.set(0.45 - dipTilt * 0.25, 0, 0);
+      this.anglerRig.rightShoulder.rotation.set(0.95 - yawSwing * 0.32, -0.14, -0.22);
+      this.anglerRig.rightForearm.rotation.set(0.45 + dipTilt * 0.25, 0, 0);
+
+      // Stow fishing rod upright in rear milk-crate rod holder while paddling
+      this.anglerRig.rodPivot.position.set(-0.34, 0.42, 0.98);
+      this.anglerRig.rodPivot.rotation.set(-0.52, -0.35, 0.18);
     } else {
-      this.paddleGroup.rotation.y *= Math.max(0, 1 - dt * 5);
-      this.paddleGroup.rotation.z *= Math.max(0, 1 - dt * 5);
+      // Rest paddle cleanly across lap mount while fishing / stopped
+      this.kayakRig.paddlePivot.position.set(0, 0.62, -0.58);
+      this.kayakRig.paddlePivot.rotation.set(0.08, 0, 0);
+
+      const rodSwingX = this.castCharge * 0.78 - this.castRelease * 0.45;
+      this.anglerRig.bodyGroup.rotation.set(castPitch, 0, 0);
+      this.anglerRig.headGroup.rotation.set(-castPitch * 0.4, 0, 0);
+
+      this.anglerRig.rightShoulder.rotation.set(lerp(this.anglerRig.rightShoulder.rotation.x, 0.95 - rodSwingX, dt * 12), 0, -0.1);
+      this.anglerRig.rightForearm.rotation.set(0.35 + this.castCharge * 0.35, 0, 0);
+      this.anglerRig.leftShoulder.rotation.set(0.42, 0, 0.14);
+      this.anglerRig.leftForearm.rotation.set(0.34, 0, 0);
+
+      this.anglerRig.rodPivot.position.set(0.36, 0.38, -0.34);
+      this.anglerRig.rodPivot.rotation.set(rodSwingX, 0, this.rodLateral * -0.16);
     }
 
-    // Spawn soft kayak wake ripples while moving
-    if (this.speed > 1.3) {
+    // Crisp V-wake foam ribbons trailing behind the stern proportional to speed
+    const wakeStrength = clamp((this.speed - 0.8) / 8.0, 0, 1);
+    this.kayakRig.wakeMat.opacity = wakeStrength * 0.68;
+    const wakeScaleZ = 0.38 + wakeStrength * 0.85;
+    const wakeScaleX = 0.65 + wakeStrength * 0.45;
+    this.kayakRig.wakeLeft.scale.set(wakeScaleX, 1, wakeScaleZ);
+    this.kayakRig.wakeRight.scale.set(wakeScaleX, 1, wakeScaleZ);
+
+    // Subtle fading stern ripple rings while moving
+    if (this.speed > 1.2) {
       this.wakeTimer -= dt;
       if (this.wakeTimer <= 0) {
-        this.wakeTimer = 0.22;
+        this.wakeTimer = clamp(0.38 - wakeStrength * 0.18, 0.18, 0.38);
         this.world.spawnSplashRing(
-          this.kayakPos.x - fwdX * 1.6,
-          this.kayakPos.z - fwdZ * 1.6,
-          2.1,
-          0xd8eff6
+          this.kayakPos.x - fwdX * 1.9,
+          this.kayakPos.z - fwdZ * 1.9,
+          1.9 + wakeStrength * 1.1,
+          0xdcf2f8
         );
       }
     }
   }
 
-  private updateRodGeometry(): void {
-    const pos = this.rodLine.geometry.attributes.position as THREE.BufferAttribute;
-    const base = new THREE.Vector3(0.42, 1.15, -0.35);
-    const vib = this.rodShake * Math.sin(this.elapsed * 48) * 0.06;
+  private applyKayakWavePose(bankRoll: number): number {
+    const x = this.kayakPos.x;
+    const z = this.kayakPos.z;
+    const hCenter = this.world.getWaveHeight(x, z);
+    const fwdX = -Math.sin(this.kayakYaw);
+    const fwdZ = -Math.cos(this.kayakYaw);
+    const rightX = Math.cos(this.kayakYaw);
+    const rightZ = -Math.sin(this.kayakYaw);
 
-    for (let i = 0; i < 7; i++) {
-      const t = i / 6;
-      const flex = t * t * this.rodBend;
-      const x = base.x + t * 0.15 + t * t * this.rodLateral * 0.95 + vib * t;
-      const y = base.y + t * 1.68 - flex * 1.25;
-      const z = base.z - t * 2.25 - flex * 0.28;
-      pos.setXYZ(i, x, y, z);
-      if (i === 6) {
-        this.rodTipLocal.set(x, y, z);
-      }
-    }
-    pos.needsUpdate = true;
+    const hBow = this.world.getWaveHeight(x + fwdX * 1.8, z + fwdZ * 1.8);
+    const hStern = this.world.getWaveHeight(x - fwdX * 1.8, z - fwdZ * 1.8);
+    const hRight = this.world.getWaveHeight(x + rightX * 0.65, z + rightZ * 0.65);
+    const hLeft = this.world.getWaveHeight(x - rightX * 0.65, z - rightZ * 0.65);
+
+    const pitch = clamp((hBow - hStern) * 0.48, -0.14, 0.14);
+    const waveRoll = clamp((hLeft - hRight) * 0.65, -0.14, 0.14);
+
+    this.kayakPos.y = hCenter;
+    this.kayakGroup.position.set(x, hCenter, z);
+    this.kayakGroup.rotation.set(0, this.kayakYaw, 0);
+    this.kayakRig.hullGroup.rotation.set(pitch, 0, waveRoll + bankRoll);
+    return hCenter;
   }
 
   private updateCamera(dt: number, focusPoint: THREE.Vector3 | null): void {
-    // Gently follow kayak yaw behind the stern when moving and not dragging
     if (this.mode === 'KAYAK' && !this.isRightDragging && !this.keys.has('KeyQ') && !this.keys.has('KeyE')) {
       if (this.speed > 1.0 && !focusPoint) {
         this.camYaw = lerpAngle(this.camYaw, this.kayakYaw, Math.min(1, dt * 2.2));
@@ -565,7 +516,6 @@ export class PlayerController {
     const rightX = Math.cos(this.camYaw);
     const rightZ = -Math.sin(this.camYaw);
 
-    // Over-the-right-shoulder offset
     const horiz = Math.cos(this.camPitch) * this.camDist;
     const vert = Math.sin(this.camPitch) * this.camDist + (this.mode === 'KAYAK' ? 1.55 : 2.15);
     const shoulderOffset = 1.15;
@@ -578,7 +528,6 @@ export class PlayerController {
     this.tmpVec.set(desiredX, desiredY, desiredZ);
     this.currentCamPos.lerp(this.tmpVec, Math.min(1, dt * 7.5));
 
-    // Look ahead over the shoulder, blending gently toward the bobber/fish while fishing
     let lookX = this.position.x - backX * 7.5 + rightX * 0.45;
     let lookY = this.position.y + (this.mode === 'KAYAK' ? 1.15 : 1.55);
     let lookZ = this.position.z - backZ * 7.5 + rightZ * 0.45;
