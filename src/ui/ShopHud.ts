@@ -1,19 +1,29 @@
-import { GEAR_TIERS, type GearConfig, type GearTierId } from '../data/gearData';
+import type { BaitId } from '../data/fishData';
+import {
+  BAIT_ITEMS,
+  GEAR_TIERS,
+  type GearConfig,
+  type GearTierId,
+} from '../data/gearData';
+import type { FishingHudSnapshot } from '../systems/FishingLoop';
 
 export interface ShopHudCallbacks {
   onBuyGear: (gearId: GearTierId) => void;
+  onBuyOrEquipBait: (baitId: BaitId) => void;
   onSellLivewell: () => void;
   onToggleMute: () => boolean;
 }
 
 export class ShopHud {
   private readonly cashEl: HTMLSpanElement;
-  private readonly gearEl: HTMLSpanElement;
+  private readonly vesselEl: HTMLSpanElement;
+  private readonly depthPill: HTMLSpanElement;
   private readonly livewellSellBtn: HTMLButtonElement;
   private readonly shopToggleBtn: HTMLButtonElement;
   private readonly muteBtn: HTMLButtonElement;
   private readonly shopPanel: HTMLDivElement;
-  private readonly shopList: HTMLDivElement;
+  private readonly gearList: HTMLDivElement;
+  private readonly baitList: HTMLDivElement;
 
   private readonly fightHud: HTMLDivElement;
   private readonly fightSpeciesEl: HTMLDivElement;
@@ -25,6 +35,8 @@ export class ShopHud {
   private readonly staminaFill: HTMLDivElement;
   private readonly staminaPct: HTMLSpanElement;
 
+  private readonly chargeWrap: HTMLDivElement;
+  private readonly chargeFill: HTMLDivElement;
   private readonly toastEl: HTMLDivElement;
   private readonly promptEl: HTMLDivElement;
 
@@ -35,35 +47,39 @@ export class ShopHud {
   constructor(container: HTMLElement, callbacks: ShopHudCallbacks) {
     this.callbacks = callbacks;
 
-    // Top-left HUD + Bait Shop popover
+    // Minimal top-left HUD: Angler West | $ Cash | Vessel | Bait Shop | Audio Mute
     const topLeft = document.createElement('div');
     topLeft.className = 'hud-top-left';
     topLeft.innerHTML = `
       <div class="hud-strip">
         <span class="hud-brand">Angler West</span>
         <span class="hud-pill hud-cash">$<span data-field="cash">0</span></span>
-        <span class="hud-pill hud-gear" data-field="gear">Cane Pole</span>
+        <span class="hud-pill hud-gear" data-field="vessel">On Foot</span>
         <button type="button" class="aw-btn aw-btn-emerald" data-action="sell-livewell" style="display:none;padding:4px 9px;">Sell Livewell</button>
         <button type="button" class="aw-btn aw-btn-gold" data-action="shop-toggle" style="padding:4px 10px;">Bait Shop</button>
         <button type="button" class="aw-btn" data-action="mute" style="padding:4px 8px;" title="Toggle Audio">🔊</button>
       </div>
       <div class="shop-panel">
         <div class="shop-header">
-          <span class="shop-title">Mini Bait Shop</span>
+          <span class="shop-title">Bait & Tackle Shop</span>
           <button type="button" class="aw-btn" data-action="shop-close" style="padding:3px 7px;">✕</button>
         </div>
-        <div data-field="shop-list" style="display:flex;flex-direction:column;gap:7px;"></div>
+        <div class="shop-section-label">Rods & Reels</div>
+        <div data-field="gear-list" class="shop-list"></div>
+        <div class="shop-section-label">Baits</div>
+        <div data-field="bait-list" class="shop-list"></div>
       </div>
     `;
     topLeft.addEventListener('pointerdown', (e) => e.stopPropagation());
 
     this.cashEl = topLeft.querySelector('[data-field="cash"]')!;
-    this.gearEl = topLeft.querySelector('[data-field="gear"]')!;
+    this.vesselEl = topLeft.querySelector('[data-field="vessel"]')!;
     this.livewellSellBtn = topLeft.querySelector('[data-action="sell-livewell"]')!;
     this.shopToggleBtn = topLeft.querySelector('[data-action="shop-toggle"]')!;
     this.muteBtn = topLeft.querySelector('[data-action="mute"]')!;
     this.shopPanel = topLeft.querySelector('.shop-panel')!;
-    this.shopList = topLeft.querySelector('[data-field="shop-list"]')!;
+    this.gearList = topLeft.querySelector('[data-field="gear-list"]')!;
+    this.baitList = topLeft.querySelector('[data-field="bait-list"]')!;
 
     this.shopToggleBtn.addEventListener('click', () => {
       this.shopOpen = !this.shopOpen;
@@ -81,12 +97,18 @@ export class ShopHud {
       this.muteBtn.textContent = muted ? '🔇' : '🔊';
     });
 
+    // Top-right lightweight depth readout (visible on kayak)
+    const topRight = document.createElement('div');
+    topRight.className = 'hud-top-right';
+    topRight.innerHTML = `<span class="hud-pill depth-pill" style="display:none;">-- ft</span>`;
+    this.depthPill = topRight.querySelector('.depth-pill')!;
+
     // Center-top Fight HUD
     this.fightHud = document.createElement('div');
     this.fightHud.className = 'fight-hud';
     this.fightHud.innerHTML = `
       <div class="fight-hud-top">
-        <div class="fight-species" data-field="species">Rainbow Trout</div>
+        <div class="fight-species" data-field="species">Mystery Fish</div>
         <span class="fight-status-pill" data-field="status">REEL IN!</span>
       </div>
       <div class="meter-group">
@@ -120,30 +142,45 @@ export class ShopHud {
     this.staminaFill = this.fightHud.querySelector('[data-field="stamina-fill"]')!;
     this.staminaPct = this.fightHud.querySelector('[data-field="stamina-pct"]')!;
 
-    // Bottom toast & control prompt
+    // Bottom cast charge meter + toast + contextual prompt
     const bottom = document.createElement('div');
     bottom.className = 'hud-bottom';
     bottom.innerHTML = `
       <div class="toast-banner"></div>
-      <div class="control-prompt">Click water or press Space to Cast</div>
+      <div class="charge-wrap">
+        <div class="charge-label">Cast Power</div>
+        <div class="meter-track charge-track">
+          <div class="meter-fill charge-fill"></div>
+        </div>
+      </div>
+      <div class="control-prompt">[WASD] Walk • [Space] Hold to Cast</div>
     `;
+    this.chargeWrap = bottom.querySelector('.charge-wrap')!;
+    this.chargeFill = bottom.querySelector('.charge-fill')!;
     this.toastEl = bottom.querySelector('.toast-banner')!;
     this.promptEl = bottom.querySelector('.control-prompt')!;
 
     container.appendChild(topLeft);
+    container.appendChild(topRight);
     container.appendChild(this.fightHud);
     container.appendChild(bottom);
   }
 
-  updateEconomy(
+  public isShopOpen(): boolean {
+    return this.shopOpen;
+  }
+
+  public updateEconomy(
     cash: number,
-    effectiveGear: GearConfig,
-    owned: Set<GearTierId>,
+    vesselLabel: string,
+    ownedGear: Set<GearTierId>,
+    ownedBaits: Set<BaitId>,
+    activeBait: BaitId,
     livewellCount: number,
     livewellValue: number
   ): void {
     this.cashEl.textContent = `${cash}`;
-    this.gearEl.textContent = effectiveGear.shortLabel;
+    this.vesselEl.textContent = vesselLabel;
 
     if (livewellCount > 0) {
       this.livewellSellBtn.style.display = 'inline-flex';
@@ -152,9 +189,10 @@ export class ShopHud {
       this.livewellSellBtn.style.display = 'none';
     }
 
-    this.shopList.innerHTML = '';
+    // Rods & Reels
+    this.gearList.innerHTML = '';
     for (const tier of GEAR_TIERS) {
-      const isOwned = owned.has(tier.id);
+      const isOwned = ownedGear.has(tier.id);
       const canAfford = cash >= tier.cost;
       const item = document.createElement('div');
       item.className = `shop-item${isOwned ? ' owned' : ''}`;
@@ -167,46 +205,87 @@ export class ShopHud {
         <div class="shop-item-row" style="margin-top:3px;">
           ${
             isOwned
-              ? `<span class="shop-owned-tag">✓ Owned & Equipped</span>`
+              ? `<span class="shop-owned-tag">✓ Owned</span>`
               : `<button type="button" class="aw-btn aw-btn-gold" ${canAfford ? '' : 'disabled'} style="width:100%;padding:5px 8px;">Buy — $${tier.cost}</button>`
           }
         </div>
       `;
       if (!isOwned) {
-        const buyBtn = item.querySelector('button');
-        buyBtn?.addEventListener('click', () => {
+        item.querySelector('button')?.addEventListener('click', () => {
           this.callbacks.onBuyGear(tier.id);
         });
       }
-      this.shopList.appendChild(item);
+      this.gearList.appendChild(item);
+    }
+
+    // Baits
+    this.baitList.innerHTML = '';
+    for (const bait of BAIT_ITEMS) {
+      const isOwned = ownedBaits.has(bait.id);
+      const isEquipped = activeBait === bait.id;
+      const canAfford = cash >= bait.cost;
+      const item = document.createElement('div');
+      item.className = `shop-item${isEquipped ? ' owned' : ''}`;
+      item.innerHTML = `
+        <div class="shop-item-row">
+          <span class="shop-item-name">${bait.name}</span>
+          <span class="shop-item-badge">${bait.badgeText}</span>
+        </div>
+        <div class="shop-item-desc">${bait.description}</div>
+        <div class="shop-item-row" style="margin-top:3px;">
+          ${
+            isEquipped
+              ? `<span class="shop-owned-tag">✓ Equipped</span>`
+              : isOwned
+                ? `<button type="button" class="aw-btn" style="width:100%;padding:5px 8px;">Equip</button>`
+                : `<button type="button" class="aw-btn aw-btn-gold" ${canAfford ? '' : 'disabled'} style="width:100%;padding:5px 8px;">Buy — $${bait.cost}</button>`
+          }
+        </div>
+      `;
+      if (!isEquipped) {
+        item.querySelector('button')?.addEventListener('click', () => {
+          this.callbacks.onBuyOrEquipBait(bait.id);
+        });
+      }
+      this.baitList.appendChild(item);
     }
   }
 
-  updateFightHud(
-    visible: boolean,
-    speciesName: string,
-    tension: number,
-    staminaPct: number,
-    isSurging: boolean,
-    isTired: boolean,
-    gear: GearConfig
-  ): void {
-    this.fightHud.classList.toggle('visible', visible);
-    if (!visible) return;
+  public updateDepthReadout(visible: boolean, depthFt: number, zoneLabel: string): void {
+    this.depthPill.style.display = visible ? 'inline-flex' : 'none';
+    if (visible) {
+      this.depthPill.textContent = `${zoneLabel} • ${Math.round(depthFt)} ft`;
+    }
+  }
 
-    this.fightSpeciesEl.textContent = speciesName;
-    this.fightStatusEl.classList.remove('surge', 'tired');
-    if (isSurging) {
-      this.fightStatusEl.textContent = 'SURGING! RELEASE!';
-      this.fightStatusEl.classList.add('surge');
-    } else if (isTired) {
-      this.fightStatusEl.textContent = 'TIRED — LAND IT!';
-      this.fightStatusEl.classList.add('tired');
-    } else {
-      this.fightStatusEl.textContent = 'HOLD TO REEL!';
+  public updateFishingHud(snap: FishingHudSnapshot, gear: GearConfig): void {
+    // Cast charge bar
+    const charging = snap.state === 'CHARGING';
+    this.chargeWrap.classList.toggle('visible', charging);
+    if (charging) {
+      this.chargeFill.style.width = `${Math.round(snap.chargePower * 100)}%`;
     }
 
-    const clampedT = Math.max(0, Math.min(100, tension));
+    // Fight HUD
+    const fighting = snap.state === 'FIGHTING';
+    this.fightHud.classList.toggle('visible', fighting);
+    if (!fighting) return;
+
+    this.fightSpeciesEl.textContent = snap.speciesName;
+    this.fightStatusEl.classList.remove('surge', 'tired');
+
+    if (snap.isSurging) {
+      const steerHint = snap.fishLateralDir > 0 ? 'HOLD A!' : snap.fishLateralDir < 0 ? 'HOLD D!' : 'RELEASE!';
+      this.fightStatusEl.textContent = `SURGE! ${steerHint}`;
+      this.fightStatusEl.classList.add('surge');
+    } else if (snap.staminaPct < 26) {
+      this.fightStatusEl.textContent = 'TIRED — REEL IN!';
+      this.fightStatusEl.classList.add('tired');
+    } else {
+      this.fightStatusEl.textContent = 'HOLD SPACE TO REEL';
+    }
+
+    const clampedT = Math.max(0, Math.min(100, snap.tension));
     this.tensionFill.style.width = `${clampedT}%`;
     this.tensionPct.textContent = `${Math.round(clampedT)}%`;
     this.tensionFill.classList.remove('tension-safe', 'tension-warn', 'tension-danger');
@@ -217,20 +296,19 @@ export class ShopHud {
     } else {
       this.tensionFill.classList.add('tension-safe');
     }
-
     this.tensionSafeTick.style.left = `${gear.safeThreshold}%`;
     this.tensionWarnTick.style.left = `${gear.warnThreshold}%`;
 
-    const clampedS = Math.max(0, Math.min(100, staminaPct));
+    const clampedS = Math.max(0, Math.min(100, snap.staminaPct));
     this.staminaFill.style.width = `${clampedS}%`;
     this.staminaPct.textContent = `${Math.round(clampedS)}%`;
   }
 
-  setPrompt(text: string): void {
+  public setPrompt(text: string): void {
     this.promptEl.textContent = text;
   }
 
-  showToast(message: string, alert = false, durationMs = 2600): void {
+  public showToast(message: string, alert = false, durationMs = 2600): void {
     this.toastEl.textContent = message;
     this.toastEl.classList.toggle('alert', alert);
     this.toastEl.classList.add('visible');

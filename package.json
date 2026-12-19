@@ -1,7 +1,7 @@
 {
   "name": "angler-west",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,9 +9,10 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "phaser": "^3.88.2"
+    "three": "^0.172.0"
   },
   "devDependencies": {
+    "@types/three": "^0.172.0",
     "typescript": "^5.7.0",
     "vite": "^6.0.0"
   }

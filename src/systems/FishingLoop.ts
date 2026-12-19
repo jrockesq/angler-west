@@ -1,0 +1,692 @@
+import * as THREE from 'three';
+import type { SoundFx } from '../audio/soundFx';
+import {
+  FISH_SPECIES,
+  rollCatchAtDepth,
+  rollFishSpecimen,
+  type BaitId,
+  type CaughtFishRecord,
+  type FishSpeciesConfig,
+  type FishSpeciesId,
+} from '../data/fishData';
+import type { GearConfig } from '../data/gearData';
+import type { LakeWorld } from '../world/LakeWorld';
+import type { PlayerController } from '../world/PlayerController';
+
+export type FishingState =
+  | 'IDLE'
+  | 'CHARGING'
+  | 'CASTING'
+  | 'WAITING'
+  | 'BITE'
+  | 'FIGHTING'
+  | 'LANDED';
+
+export interface FishingHudSnapshot {
+  state: FishingState;
+  chargePower: number;
+  tension: number;
+  staminaPct: number;
+  isSurging: boolean;
+  isRevealed: boolean;
+  speciesName: string;
+  fishLateralDir: number; // -1 left run, +1 right run, 0 neutral
+  bobberDepthFt: number;
+}
+
+export interface FishingLoopCallbacks {
+  onLanded: (record: CaughtFishRecord) => void;
+  onToast: (message: string, alert?: boolean) => void;
+  getGear: () => GearConfig;
+  getBait: () => BaitId;
+  getPersonalBest: (speciesId: FishSpeciesId) => number;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
+}
+
+/**
+ * Complete 3D mystery-fishing state machine:
+ *   Hold/Release Cast -> Hidden Depth+Bait Roll -> Nibble & Bite Tells
+ *   -> Tension/Stamina Fight with A/D steering -> Billboarded Style 3 Breach Reveal
+ *   -> Trophy Catch Card handoff.
+ */
+export class FishingLoop {
+  public state: FishingState = 'IDLE';
+
+  private readonly scene: THREE.Scene;
+  private readonly world: LakeWorld;
+  private readonly player: PlayerController;
+  private readonly soundFx: SoundFx;
+  private readonly callbacks: FishingLoopCallbacks;
+
+  // 3D fishing visual actors
+  private readonly bobberGroup = new THREE.Group();
+  private readonly lineGeo: THREE.BufferGeometry;
+  private readonly lineMat: THREE.LineBasicMaterial;
+  private readonly lineMesh: THREE.Line;
+  private readonly breachSprite: THREE.Sprite;
+  private readonly breachMat: THREE.SpriteMaterial;
+
+  // Preloaded Style 3 fish textures (swim & 3/4 turn frame)
+  private readonly swimTextures = new Map<FishSpeciesId, THREE.Texture>();
+  private readonly turnTextures = new Map<FishSpeciesId, THREE.Texture>();
+
+  // State machine variables
+  private chargePower = 0;
+  private chargeDir = 1;
+  private castStart = new THREE.Vector3();
+  private castTarget = new THREE.Vector3();
+  private castProgress = 0;
+  private castDuration = 0.55;
+
+  private bobberPos = new THREE.Vector3();
+  private bobberDip = 0;
+  private bobberDepthFt = 0;
+  private elapsed = 0;
+
+  // Hidden rolled fish
+  private currentSpecies: FishSpeciesConfig | null = null;
+  private currentSpecimen: { weightLbs: number; lengthIn: number; value: number; sizeRatio: number } | null = null;
+  private waitTimer = 0;
+  private nibbleCount = 0;
+  private maxNibbles = 2;
+  private biteTimer = 0;
+  private rodTwitch = 0;
+
+  // Fight simulation
+  private fishWorldPos = new THREE.Vector3();
+  private fishLateralDir = 0; // -1 left, +1 right
+  private stamina = 0;
+  private maxStamina = 1;
+  private tension = 0;
+  private redlineTimer = 0;
+  private isSurging = false;
+  private surgeTimer = 0;
+  private surgeCooldown = 1.6;
+  private fishSplashTimer = 0;
+  private isRevealed = false;
+  private guaranteedBreachDone = false;
+  private breachActive = false;
+  private breachT = 0;
+  private breachDuration = 0.72;
+  private breachOrigin = new THREE.Vector3();
+  private breachApex = 2.1;
+
+  // Live input state
+  private isHoldingCastOrReel = false;
+  private readonly tmpTip = new THREE.Vector3();
+  private readonly tmpFocus = new THREE.Vector3();
+  private readonly tmpRight = new THREE.Vector3();
+  private readonly tmpFwd = new THREE.Vector3();
+
+  constructor(
+    scene: THREE.Scene,
+    world: LakeWorld,
+    player: PlayerController,
+    soundFx: SoundFx,
+    callbacks: FishingLoopCallbacks
+  ) {
+    this.scene = scene;
+    this.world = world;
+    this.player = player;
+    this.soundFx = soundFx;
+    this.callbacks = callbacks;
+
+    this.preloadFishTextures();
+
+    // Red-and-white 3D bobber
+    const redHalf = new THREE.Mesh(
+      new THREE.SphereGeometry(0.18, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.5),
+      new THREE.MeshStandardMaterial({ color: 0xe3453a, roughness: 0.4 })
+    );
+    const whiteHalf = new THREE.Mesh(
+      new THREE.SphereGeometry(0.18, 10, 8, 0, Math.PI * 2, Math.PI * 0.5, Math.PI * 0.5),
+      new THREE.MeshStandardMaterial({ color: 0xf7f2e8, roughness: 0.5 })
+    );
+    const stem = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.025, 0.025, 0.24, 6),
+      new THREE.MeshStandardMaterial({ color: 0xf7f2e8 })
+    );
+    stem.position.y = 0.22;
+    this.bobberGroup.add(redHalf, whiteHalf, stem);
+    this.bobberGroup.visible = false;
+    scene.add(this.bobberGroup);
+
+    // Dynamic 18-point catenary 3D fishing line
+    const linePts: THREE.Vector3[] = [];
+    for (let i = 0; i < 18; i++) linePts.push(new THREE.Vector3());
+    this.lineGeo = new THREE.BufferGeometry().setFromPoints(linePts);
+    this.lineMat = new THREE.LineBasicMaterial({ color: 0xf2fbff, transparent: true, opacity: 0.9 });
+    this.lineMesh = new THREE.Line(this.lineGeo, this.lineMat);
+    this.lineMesh.visible = false;
+    scene.add(this.lineMesh);
+
+    // Billboarded surface breach sprite (uses Style 3 *_turn.png or *.png)
+    this.breachMat = new THREE.SpriteMaterial({
+      color: 0xffffff,
+      transparent: true,
+      alphaTest: 0.08,
+      depthWrite: false,
+    });
+    this.breachSprite = new THREE.Sprite(this.breachMat);
+    this.breachSprite.visible = false;
+    scene.add(this.breachSprite);
+  }
+
+  private preloadFishTextures(): void {
+    const loader = new THREE.TextureLoader();
+    for (const sp of FISH_SPECIES) {
+      loader.load(
+        sp.spritePath,
+        (tex) => {
+          tex.colorSpace = THREE.SRGBColorSpace;
+          this.swimTextures.set(sp.id, tex);
+        },
+        undefined,
+        () => {
+          // Silently ignore if missing
+        }
+      );
+      loader.load(
+        sp.turnSpritePath,
+        (tex) => {
+          tex.colorSpace = THREE.SRGBColorSpace;
+          this.turnTextures.set(sp.id, tex);
+        },
+        undefined,
+        () => {
+          // Silently falls back to swim sprite
+        }
+      );
+    }
+  }
+
+  public isMovementLocked(): boolean {
+    return this.state !== 'IDLE';
+  }
+
+  public getFocusPoint(): THREE.Vector3 | null {
+    if (this.state === 'WAITING' || this.state === 'BITE' || this.state === 'CASTING') {
+      return this.tmpFocus.copy(this.bobberPos);
+    }
+    if (this.state === 'FIGHTING') {
+      return this.tmpFocus.copy(this.fishWorldPos);
+    }
+    return null;
+  }
+
+  public getSnapshot(): FishingHudSnapshot {
+    return {
+      state: this.state,
+      chargePower: this.chargePower,
+      tension: this.tension,
+      staminaPct: this.maxStamina > 0 ? clamp((this.stamina / this.maxStamina) * 100, 0, 100) : 0,
+      isSurging: this.isSurging,
+      isRevealed: this.isRevealed,
+      speciesName: this.isRevealed && this.currentSpecies ? this.currentSpecies.name : 'Mystery Fish',
+      fishLateralDir: this.fishLateralDir,
+      bobberDepthFt: this.bobberDepthFt,
+    };
+  }
+
+  public onActionDown(): void {
+    this.soundFx.unlock();
+    this.isHoldingCastOrReel = true;
+
+    if (this.state === 'IDLE') {
+      // Allow casting when stationary or drifting slowly
+      if (this.player.speed > 2.4) {
+        this.callbacks.onToast('Slow down to cast!', false);
+        return;
+      }
+      this.state = 'CHARGING';
+      this.chargePower = 0.12;
+      this.chargeDir = 1;
+      const aim = this.player.getAimDirection(this.tmpFwd);
+      this.player.faceDirection(aim.x, aim.z);
+      return;
+    }
+
+    if (this.state === 'WAITING') {
+      // Reel back in cleanly to recast
+      this.resetToIdle();
+      return;
+    }
+
+    if (this.state === 'BITE') {
+      this.setHook();
+    }
+  }
+
+  public onActionUp(): void {
+    this.isHoldingCastOrReel = false;
+    if (this.state === 'CHARGING') {
+      this.releaseCast();
+    }
+  }
+
+  public resetToIdle(): void {
+    this.state = 'IDLE';
+    this.chargePower = 0;
+    this.tension = 0;
+    this.redlineTimer = 0;
+    this.isSurging = false;
+    this.isRevealed = false;
+    this.breachActive = false;
+    this.breachSprite.visible = false;
+    this.bobberGroup.visible = false;
+    this.lineMesh.visible = false;
+    this.currentSpecies = null;
+    this.currentSpecimen = null;
+    this.player.setRodBend(0, 0, 0);
+  }
+
+  private releaseCast(): void {
+    const gear = this.callbacks.getGear();
+    const aim = this.player.getAimDirection(this.tmpFwd);
+    this.player.faceDirection(aim.x, aim.z);
+
+    const dist = 7.5 + this.chargePower * (gear.maxCastDist - 7.5);
+    this.player.getRodTipWorldPosition(this.castStart);
+    this.castTarget.set(
+      this.player.position.x + aim.x * dist,
+      0.06,
+      this.player.position.z + aim.z * dist
+    );
+
+    this.castProgress = 0;
+    this.castDuration = clamp(dist / 32, 0.36, 0.72);
+    this.bobberPos.copy(this.castStart);
+    this.bobberGroup.position.copy(this.bobberPos);
+    this.bobberGroup.visible = true;
+    this.lineMesh.visible = true;
+    this.state = 'CASTING';
+    this.soundFx.playCast();
+  }
+
+  private setHook(): void {
+    if (!this.currentSpecies || !this.currentSpecimen) {
+      this.resetToIdle();
+      return;
+    }
+
+    this.state = 'FIGHTING';
+    this.fishWorldPos.set(this.bobberPos.x, 0.05, this.bobberPos.z);
+    this.maxStamina = this.currentSpecies.maxStamina * (0.85 + this.currentSpecimen.sizeRatio * 0.42);
+    this.stamina = this.maxStamina;
+    this.tension = 30;
+    this.redlineTimer = 0;
+    this.isSurging = true;
+    this.surgeTimer = this.randRange(this.currentSpecies.surgeDurationRange) * 0.7;
+    this.surgeCooldown = this.randRange(this.currentSpecies.surgeCooldownRange);
+    this.fishLateralDir = Math.random() < 0.5 ? -1 : 1;
+    this.isRevealed = false;
+    this.guaranteedBreachDone = false;
+    this.bobberGroup.visible = false;
+
+    this.soundFx.playHookSet();
+    this.world.spawnSplashRing(this.fishWorldPos.x, this.fishWorldPos.z, 3.6, 0xf2fbff);
+    this.world.spawnWaterSpray(this.fishWorldPos.x, this.fishWorldPos.z, 12, 1.15);
+  }
+
+  private triggerSurfaceBreach(): void {
+    if (!this.currentSpecies || this.breachActive) return;
+
+    const tex =
+      this.turnTextures.get(this.currentSpecies.id) ??
+      this.swimTextures.get(this.currentSpecies.id);
+
+    this.isRevealed = true;
+    this.guaranteedBreachDone = true;
+    this.world.spawnSplashRing(this.fishWorldPos.x, this.fishWorldPos.z, 4.4, 0xffffff);
+    this.world.spawnWaterSpray(this.fishWorldPos.x, this.fishWorldPos.z, 16, 1.45);
+    this.soundFx.playSplash(1.3);
+
+    if (!tex) return;
+
+    this.breachMat.map = tex;
+    this.breachMat.needsUpdate = true;
+
+    const img = tex.image as HTMLImageElement | undefined;
+    const aspect = img && img.height > 0 ? img.width / img.height : 1.3;
+    const baseH = this.currentSpecies.breachScale * 0.85;
+    this.breachSprite.scale.set(baseH * aspect, baseH, 1);
+
+    this.breachOrigin.copy(this.fishWorldPos);
+    this.breachOrigin.y = 0.0;
+    this.breachApex = 1.9 + Math.min(1.1, this.currentSpecies.breachScale * 0.25);
+    this.breachDuration = 0.72;
+    this.breachT = 0;
+    this.breachActive = true;
+    this.breachSprite.visible = true;
+  }
+
+  public update(dt: number): void {
+    this.elapsed += dt;
+    this.rodTwitch = Math.max(0, this.rodTwitch - dt * 2.8);
+
+    switch (this.state) {
+      case 'CHARGING': {
+        this.chargePower += this.chargeDir * dt * 1.15;
+        if (this.chargePower >= 1) {
+          this.chargePower = 1;
+          this.chargeDir = -1;
+        } else if (this.chargePower <= 0.12) {
+          this.chargePower = 0.12;
+          this.chargeDir = 1;
+        }
+        // Pull rod gently back during charge
+        this.player.setRodBend(-0.18 * this.chargePower + 0.08, 0, 0);
+        break;
+      }
+
+      case 'CASTING': {
+        this.castProgress += dt / this.castDuration;
+        const t = Math.min(1, this.castProgress);
+        this.bobberPos.lerpVectors(this.castStart, this.castTarget, t);
+        this.bobberPos.y += Math.sin(t * Math.PI) * 5.2;
+        this.bobberGroup.position.copy(this.bobberPos);
+        this.updateFishingLine(this.bobberPos, 0.4, 0);
+
+        if (t >= 1) {
+          const depth = this.world.getWaterDepthFt(this.castTarget.x, this.castTarget.z);
+          if (depth < 2.0) {
+            this.callbacks.onToast('Aim for deeper open water!', false);
+            this.resetToIdle();
+            break;
+          }
+
+          this.bobberDepthFt = depth;
+          this.bobberPos.y = 0.05;
+          this.state = 'WAITING';
+          this.soundFx.playSplash(0.85);
+          this.world.spawnSplashRing(this.bobberPos.x, this.bobberPos.z, 2.5);
+          this.world.spawnWaterSpray(this.bobberPos.x, this.bobberPos.z, 6, 0.7);
+
+          // Hidden probability roll weighted by actual water depth + equipped bait
+          this.currentSpecies = rollCatchAtDepth(depth, this.callbacks.getBait());
+          this.currentSpecimen = rollFishSpecimen(this.currentSpecies);
+          this.nibbleCount = 0;
+          this.maxNibbles = 1 + Math.floor(Math.random() * 3);
+          this.waitTimer = 1.6 + Math.random() * 2.2;
+        }
+        break;
+      }
+
+      case 'WAITING': {
+        this.bobberDip += (0 - this.bobberDip) * Math.min(1, dt * 7);
+        this.bobberPos.y = 0.04 + Math.sin(this.elapsed * 2.2) * 0.045 - this.bobberDip;
+        this.bobberGroup.position.copy(this.bobberPos);
+        this.player.setRodBend(this.rodTwitch * 0.35, 0, 0);
+        this.updateFishingLine(this.bobberPos, 0.55, 0);
+
+        this.waitTimer -= dt;
+        if (this.waitTimer <= 0) {
+          this.nibbleCount++;
+          if (this.nibbleCount >= this.maxNibbles) {
+            // Full strike!
+            this.state = 'BITE';
+            this.biteTimer = 1.65;
+            this.bobberDip = 0.45;
+            this.rodTwitch = 1.0;
+            this.soundFx.playBite();
+            this.world.spawnSplashRing(this.bobberPos.x, this.bobberPos.z, 3.6, 0xf5fdff);
+            this.world.spawnWaterSpray(this.bobberPos.x, this.bobberPos.z, 10, 1.05);
+          } else {
+            // Subtle tap-tap nibble tell
+            this.bobberDip = 0.16;
+            this.rodTwitch = 0.55;
+            this.soundFx.playNibble();
+            this.world.spawnSplashRing(this.bobberPos.x, this.bobberPos.z, 1.5, 0xd8f0f6);
+            this.waitTimer = 0.9 + Math.random() * 0.95;
+          }
+        }
+        break;
+      }
+
+      case 'BITE': {
+        this.biteTimer -= dt;
+        this.bobberPos.y = -0.32 + Math.sin(this.elapsed * 28) * 0.06;
+        this.bobberGroup.position.copy(this.bobberPos);
+        this.player.setRodBend(0.65, Math.sin(this.elapsed * 26) * 0.18, 0.5);
+        this.updateFishingLine(this.bobberPos, 0.12, 0.65);
+
+        if (this.biteTimer <= 0) {
+          this.callbacks.onToast('Missed the strike — wait for another bite!', false);
+          this.nibbleCount = 0;
+          this.bobberDip = 0;
+          this.state = 'WAITING';
+          this.waitTimer = 1.8 + Math.random() * 1.5;
+        }
+        break;
+      }
+
+      case 'FIGHTING': {
+        this.updateFighting(dt);
+        break;
+      }
+
+      case 'IDLE':
+      case 'LANDED':
+        break;
+    }
+
+    // Animate airborne billboarded breach sprite independent of fight frame
+    if (this.breachActive) {
+      this.breachT += dt;
+      const u = this.breachT / this.breachDuration;
+      if (u >= 1) {
+        this.breachActive = false;
+        this.breachSprite.visible = false;
+        this.world.spawnSplashRing(this.fishWorldPos.x, this.fishWorldPos.z, 3.8, 0xffffff);
+        this.world.spawnWaterSpray(this.fishWorldPos.x, this.fishWorldPos.z, 12, 1.2);
+      } else {
+        const arcY = Math.sin(u * Math.PI) * this.breachApex;
+        const driftX = this.fishLateralDir * u * 1.35;
+        this.breachSprite.position.set(
+          this.breachOrigin.x + driftX,
+          arcY + 0.15,
+          this.breachOrigin.z
+        );
+        // Subtle dynamic jump tilt across the arc
+        this.breachMat.rotation = (0.5 - u) * 0.55 * (this.fishLateralDir >= 0 ? 1 : -1);
+      }
+    }
+  }
+
+  private updateFighting(dt: number): void {
+    const sp = this.currentSpecies;
+    const specimen = this.currentSpecimen;
+    if (!sp || !specimen) {
+      this.resetToIdle();
+      return;
+    }
+
+    const gear = this.callbacks.getGear();
+    const staminaRatio = this.stamina / this.maxStamina;
+    const steerIn = this.player.getSteerInput(); // -1 left, +1 right
+
+    // Counter-steering bonus when pulling opposite the fish's lateral run
+    const isCounterSteering =
+      steerIn !== 0 && this.fishLateralDir !== 0 && Math.sign(steerIn) !== Math.sign(this.fishLateralDir);
+
+    // Surge / rest cycle
+    if (this.isSurging) {
+      this.surgeTimer -= dt;
+      if (this.surgeTimer <= 0) {
+        this.isSurging = false;
+        this.surgeCooldown = this.randRange(sp.surgeCooldownRange) * (1.2 - staminaRatio * 0.35);
+      }
+    } else {
+      this.surgeCooldown -= dt;
+      if (this.surgeCooldown <= 0 && staminaRatio > 0.12) {
+        this.isSurging = true;
+        this.surgeTimer = this.randRange(sp.surgeDurationRange) * (0.55 + staminaRatio * 0.5);
+        this.fishLateralDir = Math.random() < 0.5 ? -1 : 1;
+
+        // Trigger dramatic surface breach reveal on surge!
+        if (!this.guaranteedBreachDone && staminaRatio < 0.85) {
+          this.triggerSurfaceBreach();
+        } else if (Math.random() < 0.38) {
+          this.triggerSurfaceBreach();
+        }
+      }
+    }
+
+    // Also guarantee the iconic breach reveal once the fish dips under 68% stamina
+    if (!this.guaranteedBreachDone && staminaRatio < 0.68) {
+      this.triggerSurfaceBreach();
+    }
+
+    // Vector from angler to hooked fish
+    const toFishX = this.fishWorldPos.x - this.player.position.x;
+    const toFishZ = this.fishWorldPos.z - this.player.position.z;
+    const dist = Math.max(0.1, Math.hypot(toFishX, toFishZ));
+    const dirX = toFishX / dist;
+    const dirZ = toFishZ / dist;
+
+    // Lateral tangent perpendicular to line
+    this.tmpRight.set(-dirZ, 0, dirX);
+
+    // Fish movement: pulls outward/laterally during surge, yields smoothly when reeling
+    if (this.isSurging) {
+      const pull = sp.surgeSpeed * (0.5 + staminaRatio * 0.5);
+      const outSpeed = this.isHoldingCastOrReel ? pull * 0.42 : pull * 0.72;
+      const latSpeed = pull * 0.68 * this.fishLateralDir * (isCounterSteering ? 0.48 : 1.0);
+      this.fishWorldPos.x += (dirX * outSpeed + this.tmpRight.x * latSpeed) * dt;
+      this.fishWorldPos.z += (dirZ * outSpeed + this.tmpRight.z * latSpeed) * dt;
+
+      this.fishSplashTimer -= dt;
+      if (this.fishSplashTimer <= 0) {
+        this.fishSplashTimer = 0.22;
+        this.world.spawnSplashRing(this.fishWorldPos.x, this.fishWorldPos.z, 2.2, 0xeefaff);
+        this.soundFx.playSurgeSplash();
+      }
+    } else if (this.isHoldingCastOrReel) {
+      const pullIn = gear.reelPullSpeed * (staminaRatio < 0.28 ? 1.28 : 1.0);
+      this.fishWorldPos.x -= dirX * pullIn * dt;
+      this.fishWorldPos.z -= dirZ * pullIn * dt;
+      // Gentle lateral drift
+      this.fishWorldPos.x += this.tmpRight.x * this.fishLateralDir * 1.4 * dt;
+      this.fishWorldPos.z += this.tmpRight.z * this.fishLateralDir * 1.4 * dt;
+    }
+
+    // Keep hooked fish in navigable water so it never runs onto dry land
+    if (this.world.getWaterDepthFt(this.fishWorldPos.x, this.fishWorldPos.z) < 2.2) {
+      this.fishWorldPos.x -= dirX * 1.2;
+      this.fishWorldPos.z -= dirZ * 1.2;
+      this.fishLateralDir *= -1;
+    }
+    this.fishWorldPos.y = 0.04;
+
+    // Tension & stamina physics
+    if (this.isHoldingCastOrReel) {
+      const surgeMult = this.isSurging ? gear.surgeTensionMultiplier * sp.surgePullForce : 0.68;
+      const steerRelief = isCounterSteering ? 0.72 : 1.0;
+      this.tension += gear.tensionBuildRate * surgeMult * steerRelief * dt;
+      this.stamina -= gear.staminaDrainRate * (this.isSurging ? 0.55 : 1.0) * (isCounterSteering ? 1.28 : 1.0) * dt;
+      this.soundFx.playReelTick(this.tension / 100);
+    } else {
+      const decayMult = this.isSurging ? 0.72 : 1.15;
+      this.tension -= gear.tensionDecayRate * decayMult * dt;
+      if (this.isSurging) {
+        this.stamina -= (isCounterSteering ? 6.5 : 3.2) * dt;
+      }
+    }
+    this.tension = clamp(this.tension, 0, 100);
+    this.stamina = Math.max(0, this.stamina);
+
+    // Update rod bend & fishing line straight from rod tip to fish!
+    const tNorm = this.tension / 100;
+    this.player.setRodBend(0.22 + tNorm * 0.88, steerIn * 0.45, tNorm > 0.7 ? tNorm : 0);
+    this.updateFishingLine(this.fishWorldPos, (1 - tNorm) * 0.7, tNorm);
+
+    // Snap check
+    if (this.tension >= 99.5) {
+      this.redlineTimer += dt;
+      if (this.redlineTimer >= 0.3) {
+        this.soundFx.playSnap();
+        this.callbacks.onToast('LINE SNAPPED! Ease off Space during surges and counter-steer with A/D.', true);
+        this.resetToIdle();
+        return;
+      }
+    } else {
+      this.redlineTimer = Math.max(0, this.redlineTimer - dt * 2);
+    }
+
+    // Land check
+    const newDist = Math.hypot(
+      this.fishWorldPos.x - this.player.position.x,
+      this.fishWorldPos.z - this.player.position.z
+    );
+    if (this.stamina <= 0.1 || (newDist < 4.2 && staminaRatio < 0.28)) {
+      this.completeLanding(sp, specimen);
+    }
+  }
+
+  private completeLanding(
+    species: FishSpeciesConfig,
+    specimen: { weightLbs: number; lengthIn: number; value: number; sizeRatio: number }
+  ): void {
+    const prevBest = this.callbacks.getPersonalBest(species.id);
+    const isNewRecord = specimen.weightLbs > prevBest;
+
+    const record: CaughtFishRecord = {
+      uid: `${species.id}_${Date.now()}`,
+      species,
+      weightLbs: specimen.weightLbs,
+      lengthIn: specimen.lengthIn,
+      value: specimen.value,
+      depthCaughtFt: this.bobberDepthFt,
+      portraitSrc: species.spritePath, // Exact Style 3 PNG!
+      isNewRecord,
+    };
+
+    this.soundFx.playLanded();
+    this.state = 'LANDED';
+    this.breachActive = false;
+    this.breachSprite.visible = false;
+    this.bobberGroup.visible = false;
+    this.lineMesh.visible = false;
+    this.player.setRodBend(0, 0, 0);
+    this.callbacks.onLanded(record);
+  }
+
+  private updateFishingLine(targetPos: THREE.Vector3, sagFactor: number, tensionNorm: number): void {
+    this.player.getRodTipWorldPosition(this.tmpTip);
+    const pos = this.lineGeo.attributes.position as THREE.BufferAttribute;
+    const dist = this.tmpTip.distanceTo(targetPos);
+    const sag = sagFactor * Math.min(3.5, dist * 0.16);
+    const vibe = tensionNorm > 0.72 ? Math.sin(this.elapsed * 58) * 0.12 * tensionNorm : 0;
+
+    const midX = (this.tmpTip.x + targetPos.x) * 0.5;
+    const midY = (this.tmpTip.y + targetPos.y) * 0.5 - sag + vibe;
+    const midZ = (this.tmpTip.z + targetPos.z) * 0.5;
+
+    for (let i = 0; i < 18; i++) {
+      const t = i / 17;
+      const omt = 1 - t;
+      const x = omt * omt * this.tmpTip.x + 2 * omt * t * midX + t * t * targetPos.x;
+      const y = omt * omt * this.tmpTip.y + 2 * omt * t * midY + t * t * targetPos.y;
+      const z = omt * omt * this.tmpTip.z + 2 * omt * t * midZ + t * t * targetPos.z;
+      pos.setXYZ(i, x, y, z);
+    }
+    pos.needsUpdate = true;
+
+    const gear = this.callbacks.getGear();
+    const tPct = tensionNorm * 100;
+    if (tPct >= gear.warnThreshold) {
+      this.lineMat.color.setHex(0xff6b63);
+    } else if (tPct >= gear.safeThreshold) {
+      this.lineMat.color.setHex(0xffd066);
+    } else {
+      this.lineMat.color.setHex(0xf2fbff);
+    }
+  }
+
+  private randRange([min, max]: [number, number]): number {
+    return min + Math.random() * (max - min);
+  }
+}

@@ -1,4 +1,6 @@
-export type GearTierId = 'cane_pole' | 'spinning_reel' | 'kayak';
+import type { BaitId } from './fishData';
+
+export type GearTierId = 'cane_pole' | 'spinning_reel' | 'heavy_rod';
 
 export interface GearConfig {
   id: GearTierId;
@@ -7,9 +9,7 @@ export interface GearConfig {
   cost: number;
   description: string;
   badgeText: string;
-  anglerX: number;
-  isKayak: boolean;
-  maxCastX: number;
+  maxCastDist: number;
   tensionBuildRate: number;
   surgeTensionMultiplier: number;
   tensionDecayRate: number;
@@ -21,95 +21,114 @@ export interface GearConfig {
   staminaDrainRate: number;
 }
 
+export interface BaitConfig {
+  id: BaitId;
+  name: string;
+  cost: number;
+  description: string;
+  badgeText: string;
+}
+
 export const GEAR_TIERS: GearConfig[] = [
   {
     id: 'cane_pole',
-    name: 'Shore / Cane Pole',
+    name: 'Cane Pole',
     shortLabel: 'Cane Pole',
     cost: 0,
-    description: 'Simple dockside setup. Reaches the shallow reeds & mid shelf.',
+    description: 'Starter dock rod. Solid for reeds & shallow trout.',
     badgeText: 'Starter',
-    anglerX: 208,
-    isKayak: false,
-    maxCastX: 620,
-    tensionBuildRate: 34,
-    surgeTensionMultiplier: 2.35,
-    tensionDecayRate: 30,
+    maxCastDist: 17,
+    tensionBuildRate: 30,
+    surgeTensionMultiplier: 2.1,
+    tensionDecayRate: 34,
     safeThreshold: 55,
     warnThreshold: 80,
-    reelPullSpeed: 118,
-    staminaDrainRate: 15,
+    reelPullSpeed: 5.5,
+    staminaDrainRate: 16,
   },
   {
     id: 'spinning_reel',
     name: 'Spinning Reel',
     shortLabel: 'Spinning Reel',
     cost: 45,
-    description: 'Smooth drag system gives a wider safe tension window and stronger reeling.',
+    description: 'Longer cast + smoother drag for a wider safe tension window.',
     badgeText: 'Drag Upgrade',
-    anglerX: 208,
-    isKayak: false,
-    maxCastX: 700,
-    tensionBuildRate: 23,
-    surgeTensionMultiplier: 1.75,
-    tensionDecayRate: 40,
+    maxCastDist: 22,
+    tensionBuildRate: 22,
+    surgeTensionMultiplier: 1.65,
+    tensionDecayRate: 42,
     safeThreshold: 66,
     warnThreshold: 86,
-    reelPullSpeed: 145,
-    staminaDrainRate: 20,
+    reelPullSpeed: 6.8,
+    staminaDrainRate: 21,
   },
   {
-    id: 'kayak',
-    name: 'Angler Kayak',
-    shortLabel: 'Kayak',
-    cost: 120,
-    description: 'Paddle out past the reeds to unlock the Drop-Off & Deep Basin giants.',
-    badgeText: 'Deep Water',
-    anglerX: 545,
-    isKayak: true,
-    maxCastX: 1215,
-    tensionBuildRate: 27,
-    surgeTensionMultiplier: 1.95,
-    tensionDecayRate: 36,
-    safeThreshold: 62,
-    warnThreshold: 84,
-    reelPullSpeed: 138,
-    staminaDrainRate: 19,
+    id: 'heavy_rod',
+    name: 'Heavy Lake Rod',
+    shortLabel: 'Heavy Rod',
+    cost: 95,
+    description: 'Built for Mackinaw dives and massive deep-basin Sturgeon runs.',
+    badgeText: 'Pro Rig',
+    maxCastDist: 27,
+    tensionBuildRate: 18,
+    surgeTensionMultiplier: 1.45,
+    tensionDecayRate: 48,
+    safeThreshold: 72,
+    warnThreshold: 89,
+    reelPullSpeed: 8.2,
+    staminaDrainRate: 26,
   },
 ];
 
 export const GEAR_MAP: Record<GearTierId, GearConfig> = {
   cane_pole: GEAR_TIERS[0],
   spinning_reel: GEAR_TIERS[1],
-  kayak: GEAR_TIERS[2],
+  heavy_rod: GEAR_TIERS[2],
 };
 
-/**
- * Combines all owned gear upgrades cleanly so launching the Kayak
- * never downgrades an already-owned Spinning Reel drag system.
- */
-export function computeEffectiveGear(owned: Set<GearTierId>): GearConfig {
-  const hasReel = owned.has('spinning_reel');
-  const hasKayak = owned.has('kayak');
+export const BAIT_ITEMS: BaitConfig[] = [
+  {
+    id: 'worm',
+    name: 'Worm & Bobber',
+    cost: 0,
+    description: 'Balanced starter rig — reliable for Trout & Bass.',
+    badgeText: 'All-Round',
+  },
+  {
+    id: 'spinner',
+    name: 'Spinnerbait',
+    cost: 20,
+    description: 'Flashes near reeds to tempt aggressive Bass & Rainbows.',
+    badgeText: 'Shallows',
+  },
+  {
+    id: 'deep_jig',
+    name: 'Deep Spoon Jig',
+    cost: 35,
+    description: 'Sinks fast down the drop-off for Lake Trout (Mackinaw).',
+    badgeText: 'Drop-Off',
+  },
+  {
+    id: 'cut_bait',
+    name: 'Heavy Cut Bait',
+    cost: 50,
+    description: 'Odor-rich bottom bait favored by giant White Sturgeon.',
+    badgeText: 'Deep Basin',
+  },
+];
 
-  if (hasKayak && hasReel) {
-    return {
-      ...GEAR_MAP.kayak,
-      name: 'Kayak + Spinning Reel',
-      shortLabel: 'Kayak + Reel',
-      tensionBuildRate: 21,
-      surgeTensionMultiplier: 1.65,
-      tensionDecayRate: 44,
-      safeThreshold: 68,
-      warnThreshold: 88,
-      reelPullSpeed: 158,
-      staminaDrainRate: 23,
-    };
+export const BAIT_MAP: Record<BaitId, BaitConfig> = {
+  worm: BAIT_ITEMS[0],
+  spinner: BAIT_ITEMS[1],
+  deep_jig: BAIT_ITEMS[2],
+  cut_bait: BAIT_ITEMS[3],
+};
+
+export function computeEffectiveGear(owned: Set<GearTierId>): GearConfig {
+  if (owned.has('heavy_rod')) {
+    return { ...GEAR_MAP.heavy_rod };
   }
-  if (hasKayak) {
-    return { ...GEAR_MAP.kayak };
-  }
-  if (hasReel) {
+  if (owned.has('spinning_reel')) {
     return { ...GEAR_MAP.spinning_reel };
   }
   return { ...GEAR_MAP.cane_pole };

@@ -1,0 +1,828 @@
+import * as THREE from 'three';
+
+interface RiseRing {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  age: number;
+  maxAge: number;
+  startR: number;
+  endR: number;
+}
+
+interface ShadowTell {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  vx: number;
+  vz: number;
+  age: number;
+  maxAge: number;
+}
+
+interface SprayDrop {
+  mesh: THREE.Mesh;
+  vx: number;
+  vy: number;
+  vz: number;
+  age: number;
+  maxAge: number;
+}
+
+interface ReedItem {
+  group: THREE.Group;
+  phase: number;
+  baseZRot: number;
+  baseXRot: number;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Stylized low-poly alpine lake world with opaque depth-colored hazy water,
+ * wooden fishing dock, cattail reeds, lily pads, pine banks, snow-capped peaks,
+ * and subtle diegetic surface tells (rise rings, blurred shadows, weed boils).
+ *
+ * Coordinate convention:
+ *  - Y = 0 is water surface.
+ *  - Dock runs from shore (z = 34) straight out into shallow cove (z = 14).
+ *  - Heading North (-Z) moves from Reeds -> Mid-Shelf -> Drop-Off -> Deep Basin.
+ */
+export class LakeWorld {
+  public readonly group = new THREE.Group();
+
+  public readonly dockMinX = -2.1;
+  public readonly dockMaxX = 2.1;
+  public readonly dockMinZ = 14.0;
+  public readonly dockMaxZ = 34.0;
+  public readonly dockDeckY = 0.85;
+
+  private waterMaterial!: THREE.ShaderMaterial;
+  private elapsed = 0;
+  private ringGeo!: THREE.RingGeometry;
+  private dropGeo!: THREE.SphereGeometry;
+  private shadowTex!: THREE.CanvasTexture;
+
+  private rings: RiseRing[] = [];
+  private shadows: ShadowTell[] = [];
+  private sprays: SprayDrop[] = [];
+  private reeds: ReedItem[] = [];
+  private lilyPads: Array<{ mesh: THREE.Mesh; phase: number; baseY: number }> = [];
+
+  private nextAmbientRing = 1.0;
+  private nextShadow = 2.2;
+  private nextWeedBoil = 2.8;
+
+  private readonly sunDir = new THREE.Vector3(0.45, 0.72, -0.52).normalize();
+  private readonly fogColor = new THREE.Color(0xb9d6e4);
+  private readonly fogDensity = 0.0044;
+
+  constructor(scene: THREE.Scene) {
+    scene.background = this.fogColor.clone();
+    scene.fog = new THREE.FogExp2(this.fogColor.getHex(), this.fogDensity);
+
+    this.ringGeo = new THREE.RingGeometry(0.84, 1.0, 28);
+    this.ringGeo.rotateX(-Math.PI / 2);
+
+    this.dropGeo = new THREE.SphereGeometry(0.08, 6, 5);
+    this.shadowTex = this.createSoftShadowTexture();
+
+    this.buildLights(scene);
+    this.buildTerrain();
+    this.buildWater();
+    this.buildDock();
+    this.buildMountains();
+    this.buildPinesAndBoulders();
+    this.buildReedsAndLilyPads();
+
+    scene.add(this.group);
+  }
+
+  /* ==========================================================================
+     BATHYMETRY & COLLISION API
+     ========================================================================== */
+
+  /** Deterministic world terrain height (Y < 0 underwater, Y > 0 dry land). */
+  public getTerrainHeight(x: number, z: number): number {
+    // Organic lake basin ellipse centered north of the dock
+    const cx = 0;
+    const cz = -28;
+    const rx = 74;
+    const rz = 56;
+    const nx = (x - cx) / rx;
+    const nz = (z - cz) / rz;
+
+    // Slight organic shoreline wobble
+    const wobble =
+      Math.sin(x * 0.045 + z * 0.03) * 0.07 +
+      Math.cos(x * 0.09 - z * 0.05) * 0.04;
+    const dist = Math.hypot(nx, nz) + wobble;
+
+    if (dist >= 1.0) {
+      // Rising banks & alpine foothills
+      const bank = dist - 1.0;
+      const hill =
+        Math.sin(x * 0.055) * Math.cos(z * 0.05) * 1.6 +
+        Math.sin(x * 0.025 + 1.2) * 2.2;
+      // Keep southern landing behind the dock gentle & walkable
+      const dockPathFlat = Math.exp(-((x * x) / 140)) * smoothstep(20, 48, z) * smoothstep(78, 46, z);
+      const raw = 0.25 + bank * 18.0 + Math.max(0, bank * bank * 16.0) + hill * Math.min(1, bank * 1.6);
+      const targetFlat = Math.max(0.25, (z - 25.5) * 0.085);
+      return THREE.MathUtils.lerp(raw, targetFlat, dockPathFlat * 0.85);
+    }
+
+    // Underwater depth profile: gradual shallow cove near dock -> deep basin north
+    const rimFactor = smoothstep(1.0, 0.72, dist);
+    // North progression: z = 25 (shallow) -> z = -68 (deep basin)
+    const northT = clamp((24 - z) / 86, 0, 1);
+
+    // Sculpt shelf zones: Reeds (~10ft) -> Mid-Shelf (~20ft) -> Drop-Off (~35ft) -> Deep Basin (~60ft)
+    const baseDepthM =
+      3.0 * rimFactor +
+      5.5 * smoothstep(0.14, 0.36, northT) * rimFactor +
+      7.2 * smoothstep(0.46, 0.68, northT) * rimFactor +
+      10.8 * smoothstep(0.70, 0.92, northT) * rimFactor;
+
+    const microBed = Math.sin(x * 0.14) * Math.cos(z * 0.12) * 0.35;
+    // Keep southern cove right around the dock gently sloped (~2 to 12ft)
+    const shoreFade = smoothstep(28, 17, z);
+    const finalDepth = Math.max(0.35, baseDepthM * (0.28 + 0.72 * shoreFade) + microBed);
+
+    return -finalDepth;
+  }
+
+  public getWaterDepthFt(x: number, z: number): number {
+    const h = this.getTerrainHeight(x, z);
+    return h < 0 ? Math.min(68, -h * 2.4) : 0;
+  }
+
+  public getZoneLabel(depthFt: number): string {
+    if (depthFt < 15) return 'Reeds (Shallow)';
+    if (depthFt < 28) return 'Mid-Shelf';
+    if (depthFt < 44) return 'Drop-Off';
+    return 'Deep Basin';
+  }
+
+  public isOnDock(x: number, z: number): boolean {
+    return (
+      x >= this.dockMinX - 0.15 &&
+      x <= this.dockMaxX + 0.15 &&
+      z >= this.dockMinZ - 0.15 &&
+      z <= this.dockMaxZ + 0.5
+    );
+  }
+
+  public getWalkHeight(x: number, z: number): number {
+    if (this.isOnDock(x, z)) {
+      if (z > 30.5) {
+        const t = clamp((z - 30.5) / 3.5, 0, 1);
+        return THREE.MathUtils.lerp(this.dockDeckY, Math.max(0.15, this.getTerrainHeight(x, z)), t);
+      }
+      return this.dockDeckY;
+    }
+    return this.getTerrainHeight(x, z);
+  }
+
+  public isWalkable(x: number, z: number): boolean {
+    if (Math.abs(x) > 95 || z > 66 || z < -98) return false;
+    if (this.isOnDock(x, z)) return true;
+    return this.getTerrainHeight(x, z) >= 0.08;
+  }
+
+  public isKayakNavigable(x: number, z: number): boolean {
+    if (Math.abs(x) > 78 || z > 32 || z < -84) return false;
+    // Avoid colliding through the wooden dock footprint
+    if (
+      x > this.dockMinX - 1.15 &&
+      x < this.dockMaxX + 1.15 &&
+      z > this.dockMinZ - 1.15 &&
+      z < this.dockMaxZ + 0.8
+    ) {
+      return false;
+    }
+    return this.getWaterDepthFt(x, z) >= 2.2;
+  }
+
+  public getDockKayakSpot(): { x: number; z: number } {
+    return { x: 3.45, z: 16.5 };
+  }
+
+  /* ==========================================================================
+     WORLD BUILDERS
+     ========================================================================== */
+
+  private buildLights(scene: THREE.Scene): void {
+    const hemi = new THREE.HemisphereLight(0xdff0ff, 0x4b634b, 0.95);
+    scene.add(hemi);
+
+    const sun = new THREE.DirectionalLight(0xfff1cf, 1.45);
+    sun.position.set(this.sunDir.x * 120, this.sunDir.y * 120, this.sunDir.z * 120);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(1024, 1024);
+    sun.shadow.camera.near = 20;
+    sun.shadow.camera.far = 260;
+    const d = 65;
+    sun.shadow.camera.left = -d;
+    sun.shadow.camera.right = d;
+    sun.shadow.camera.top = d;
+    sun.shadow.camera.bottom = -d;
+    sun.shadow.bias = -0.0005;
+    scene.add(sun);
+
+    const fill = new THREE.DirectionalLight(0x8ec1db, 0.35);
+    fill.position.set(-50, 30, 60);
+    scene.add(fill);
+  }
+
+  private buildTerrain(): void {
+    const size = 240;
+    const segs = 96;
+    const geo = new THREE.PlaneGeometry(size, size, segs, segs);
+    geo.rotateX(-Math.PI / 2);
+
+    const pos = geo.attributes.position as THREE.BufferAttribute;
+    const colors = new Float32Array(pos.count * 3);
+    const c = new THREE.Color();
+
+    const cDeepBed = new THREE.Color(0x1f2d2c);
+    const cSand = new THREE.Color(0xb8a378);
+    const cGrass = new THREE.Color(0x557b47);
+    const cForest = new THREE.Color(0x3a5d3b);
+    const cRock = new THREE.Color(0x6e7372);
+
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const z = pos.getZ(i);
+      const h = this.getTerrainHeight(x, z);
+      pos.setY(i, h);
+
+      if (h < -0.5) {
+        c.copy(cDeepBed).lerp(cSand, clamp((h + 6) / 5.5, 0, 1));
+      } else if (h < 1.3) {
+        c.copy(cSand).lerp(cGrass, clamp(h / 1.3, 0, 1));
+      } else if (h < 8.5) {
+        c.copy(cGrass).lerp(cForest, clamp((h - 1.3) / 7.2, 0, 1));
+      } else {
+        c.copy(cForest).lerp(cRock, clamp((h - 8.5) / 14.0, 0, 1));
+      }
+
+      // Subtle low-poly variation
+      const shade = 0.94 + Math.sin(x * 0.35 + z * 0.25) * 0.06;
+      colors[i * 3] = clamp(c.r * shade, 0, 1);
+      colors[i * 3 + 1] = clamp(c.g * shade, 0, 1);
+      colors[i * 3 + 2] = clamp(c.b * shade, 0, 1);
+    }
+
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.computeVertexNormals();
+
+    const mat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.92,
+      metalness: 0.0,
+      flatShading: true,
+    });
+
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.receiveShadow = true;
+    this.group.add(mesh);
+  }
+
+  private buildWater(): void {
+    const size = 210;
+    const segs = 112;
+    const geo = new THREE.PlaneGeometry(size, size, segs, segs);
+    geo.rotateX(-Math.PI / 2);
+
+    const pos = geo.attributes.position as THREE.BufferAttribute;
+    const depths = new Float32Array(pos.count);
+    for (let i = 0; i < pos.count; i++) {
+      depths[i] = this.getWaterDepthFt(pos.getX(i), pos.getZ(i));
+    }
+    geo.setAttribute('aDepth', new THREE.BufferAttribute(depths, 1));
+
+    // Opaque, hazy, reflective depth-based water shader (NO X-ray underwater view)
+    this.waterMaterial = new THREE.ShaderMaterial({
+      transparent: false,
+      depthWrite: true,
+      uniforms: {
+        uTime: { value: 0 },
+        uSunDir: { value: this.sunDir.clone() },
+        uFogColor: { value: this.fogColor.clone() },
+        uFogDensity: { value: this.fogDensity },
+        uShallowColor: { value: new THREE.Color(0x4d7d6e) }, // Olive-teal (~10ft)
+        uMidColor: { value: new THREE.Color(0x2a6878) }, // Mid-shelf teal (~20ft)
+        uDropColor: { value: new THREE.Color(0x1c4357) }, // Drop-off slate (~35ft)
+        uDeepColor: { value: new THREE.Color(0x0f2436) }, // Deep basin dark indigo (~60ft)
+        uSkyColor: { value: new THREE.Color(0xc2dce9) },
+        uSunColor: { value: new THREE.Color(0xfff1c9) },
+      },
+      vertexShader: /* glsl */ `
+        attribute float aDepth;
+        uniform float uTime;
+        varying float vDepth;
+        varying vec3 vWorldPos;
+        varying float vFogDepth;
+
+        void main() {
+          vec3 p = position;
+          float waveScale = smoothstep(0.0, 8.0, aDepth);
+          p.y += (sin(p.x * 0.28 + uTime * 1.35) * 0.055 +
+                  cos(p.z * 0.24 - uTime * 1.05) * 0.045 +
+                  sin((p.x + p.z) * 0.16 + uTime * 0.85) * 0.03) * waveScale;
+
+          vec4 worldPos = modelMatrix * vec4(p, 1.0);
+          vWorldPos = worldPos.xyz;
+          vDepth = aDepth;
+
+          vec4 mvPos = viewMatrix * worldPos;
+          vFogDepth = -mvPos.z;
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+        uniform vec3 uShallowColor;
+        uniform vec3 uMidColor;
+        uniform vec3 uDropColor;
+        uniform vec3 uDeepColor;
+        uniform vec3 uSkyColor;
+        uniform vec3 uSunColor;
+
+        varying float vDepth;
+        varying vec3 vWorldPos;
+        varying float vFogDepth;
+
+        void main() {
+          // Depth color ramp matching Angler West zones
+          vec3 col = mix(uShallowColor, uMidColor, smoothstep(4.0, 20.0, vDepth));
+          col = mix(col, uDropColor, smoothstep(20.0, 36.0, vDepth));
+          col = mix(col, uDeepColor, smoothstep(36.0, 58.0, vDepth));
+
+          // Animated pseudo-normal from overlapping ripples
+          vec2 uv = vWorldPos.xz;
+          float nx = cos(uv.x * 0.65 + uTime * 1.2) * 0.045 +
+                     sin(uv.y * 0.9 - uTime * 0.95) * 0.035 +
+                     cos((uv.x - uv.y) * 1.35 + uTime * 1.65) * 0.022;
+          float nz = sin(uv.y * 0.6 + uTime * 1.1) * 0.045 +
+                     cos(uv.x * 0.85 + uTime * 0.85) * 0.035 +
+                     sin((uv.x + uv.y) * 1.4 - uTime * 1.5) * 0.022;
+          vec3 N = normalize(vec3(nx, 1.0, nz));
+
+          // Schlick Fresnel sky reflection gives opaque hazy alpine sheen
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.4);
+          col = mix(col, uSkyColor, clamp(fresnel * 0.62 + 0.08, 0.0, 0.68));
+
+          // Subtle directional sun shimmer glints
+          vec3 H = normalize(uSunDir + V);
+          float spec = pow(max(dot(N, H), 0.0), 72.0);
+          float sparkle = smoothstep(0.62, 0.92, sin(uv.x * 2.1 + uTime * 1.9) * cos(uv.y * 1.9 - uTime * 1.6));
+          col += uSunColor * (spec * 0.65 + spec * sparkle * 0.45);
+
+          // Soft pale shoreline foam edge
+          float shoreFoam = (1.0 - smoothstep(0.15, 2.1, vDepth)) * 0.28;
+          col = mix(col, vec3(0.86, 0.93, 0.90), shoreFoam);
+
+          // Match scene exponential distance fog
+          float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
+          col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+
+    const water = new THREE.Mesh(geo, this.waterMaterial);
+    water.position.y = 0;
+    this.group.add(water);
+  }
+
+  private buildDock(): void {
+    const dockGroup = new THREE.Group();
+    const woodMat = new THREE.MeshStandardMaterial({
+      color: 0x866141,
+      roughness: 0.9,
+      flatShading: true,
+    });
+    const darkWoodMat = new THREE.MeshStandardMaterial({
+      color: 0x523925,
+      roughness: 0.95,
+      flatShading: true,
+    });
+
+    // Individual weathered planks for crisp cel-styled lines
+    const plankLen = 4.2;
+    const plankW = 0.56;
+    const plankGeo = new THREE.BoxGeometry(plankLen, 0.16, plankW);
+    for (let z = this.dockMinZ + 0.35; z <= this.dockMaxZ - 3.6; z += 0.64) {
+      const plank = new THREE.Mesh(plankGeo, woodMat);
+      plank.position.set(0, this.dockDeckY - 0.08, z);
+      plank.castShadow = true;
+      plank.receiveShadow = true;
+      dockGroup.add(plank);
+    }
+
+    // Stringer beams underneath
+    const beamGeo = new THREE.BoxGeometry(0.28, 0.32, 16.8);
+    for (const bx of [-1.55, 0, 1.55]) {
+      const beam = new THREE.Mesh(beamGeo, darkWoodMat);
+      beam.position.set(bx, this.dockDeckY - 0.3, 22.5);
+      dockGroup.add(beam);
+    }
+
+    // Gentle shore approach ramp
+    const rampGeo = new THREE.BoxGeometry(4.1, 0.16, 4.0);
+    const ramp = new THREE.Mesh(rampGeo, woodMat);
+    ramp.position.set(0, 0.56, 32.3);
+    ramp.rotation.x = 0.15;
+    ramp.receiveShadow = true;
+    dockGroup.add(ramp);
+
+    // Vertical wooden pilings into water + bollards
+    const pileGeo = new THREE.CylinderGeometry(0.2, 0.23, 6.2, 7);
+    const capGeo = new THREE.CylinderGeometry(0.23, 0.23, 0.18, 7);
+    for (const pz of [14.5, 19.5, 24.5, 29.5]) {
+      for (const px of [-1.95, 1.95]) {
+        const pile = new THREE.Mesh(pileGeo, darkWoodMat);
+        pile.position.set(px, -1.75, pz);
+        pile.castShadow = true;
+        dockGroup.add(pile);
+
+        const cap = new THREE.Mesh(capGeo, woodMat);
+        cap.position.set(px, 1.38, pz);
+        dockGroup.add(cap);
+      }
+    }
+
+    this.group.add(dockGroup);
+  }
+
+  private buildMountains(): void {
+    const peakMat = new THREE.MeshStandardMaterial({
+      color: 0x627a8b,
+      roughness: 0.96,
+      flatShading: true,
+    });
+    const snowMat = new THREE.MeshStandardMaterial({
+      color: 0xf1f3f2,
+      roughness: 0.85,
+      flatShading: true,
+    });
+
+    const count = 24;
+    for (let i = 0; i < count; i++) {
+      const ang = (i / count) * Math.PI * 2;
+      const dist = 128 + (i % 3) * 14;
+      const mx = Math.cos(ang) * dist;
+      const mz = Math.sin(ang) * dist - 14;
+
+      const h = 34 + ((i * 19) % 34);
+      const r = 24 + ((i * 11) % 16);
+
+      const mtn = new THREE.Mesh(new THREE.ConeGeometry(r, h, 6), peakMat);
+      mtn.position.set(mx, h * 0.45 - 2, mz);
+      mtn.rotation.y = i * 0.7;
+      this.group.add(mtn);
+
+      const capH = h * 0.34;
+      const cap = new THREE.Mesh(new THREE.ConeGeometry(r * 0.35, capH, 6), snowMat);
+      cap.position.set(mx, h * 0.45 - 2 + (h - capH) * 0.5 + 0.15, mz);
+      cap.rotation.y = i * 0.7;
+      this.group.add(cap);
+    }
+  }
+
+  private buildPinesAndBoulders(): void {
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c4028, roughness: 0.95, flatShading: true });
+    const leafDark = new THREE.MeshStandardMaterial({ color: 0x264835, roughness: 0.9, flatShading: true });
+    const leafMid = new THREE.MeshStandardMaterial({ color: 0x315c41, roughness: 0.9, flatShading: true });
+    const rockMat = new THREE.MeshStandardMaterial({ color: 0x7a7e7b, roughness: 0.92, flatShading: true });
+
+    const trunkGeo = new THREE.CylinderGeometry(0.24, 0.34, 2.4, 6);
+    const cone1Geo = new THREE.ConeGeometry(2.1, 3.6, 6);
+    const cone2Geo = new THREE.ConeGeometry(1.55, 3.1, 6);
+    const cone3Geo = new THREE.ConeGeometry(0.95, 2.4, 6);
+    const rockGeo = new THREE.DodecahedronGeometry(1.0, 0);
+
+    let placed = 0;
+    for (let i = 0; i < 320 && placed < 95; i++) {
+      // Deterministic pseudo-random distribution around the shoreline banks
+      const s1 = Math.sin(i * 12.9898) * 43758.5453;
+      const s2 = Math.sin(i * 78.233 + 1.4) * 43758.5453;
+      const rx = (s1 - Math.floor(s1)) * 2 - 1;
+      const rz = (s2 - Math.floor(s2)) * 2 - 1;
+      const x = rx * 92;
+      const z = rz * 90 - 12;
+
+      // Keep clear corridor directly behind the dock for clean camera sightline
+      if (Math.abs(x) < 7.5 && z > 18 && z < 48) continue;
+
+      const h = this.getTerrainHeight(x, z);
+      if (h < 1.2 || h > 16.5) continue;
+
+      const scale = 0.8 + ((i * 7) % 10) * 0.075;
+      const tree = new THREE.Group();
+      const trunk = new THREE.Mesh(trunkGeo, trunkMat);
+      trunk.position.y = 1.1;
+      trunk.castShadow = true;
+      tree.add(trunk);
+
+      const c1 = new THREE.Mesh(cone1Geo, i % 2 === 0 ? leafDark : leafMid);
+      c1.position.y = 3.2;
+      c1.castShadow = true;
+      tree.add(c1);
+
+      const c2 = new THREE.Mesh(cone2Geo, i % 2 === 0 ? leafMid : leafDark);
+      c2.position.y = 5.1;
+      c2.castShadow = true;
+      tree.add(c2);
+
+      const c3 = new THREE.Mesh(cone3Geo, leafMid);
+      c3.position.y = 6.7;
+      tree.add(c3);
+
+      tree.position.set(x, h - 0.15, z);
+      tree.scale.setScalar(scale);
+      tree.rotation.y = i * 1.13;
+      this.group.add(tree);
+      placed++;
+    }
+
+    // Scattered shoreline boulders
+    for (let i = 0; i < 28; i++) {
+      const ang = (i / 28) * Math.PI * 2 + 0.18;
+      const dist = 66 + ((i * 13) % 14);
+      const bx = Math.cos(ang) * dist;
+      const bz = Math.sin(ang) * dist * 0.78 - 22;
+      if (Math.abs(bx) < 8 && bz > 10) continue;
+      const h = this.getTerrainHeight(bx, bz);
+      if (h < -0.6 || h > 2.8) continue;
+
+      const rock = new THREE.Mesh(rockGeo, rockMat);
+      rock.position.set(bx, h + 0.25, bz);
+      rock.scale.set(1.2 + (i % 3) * 0.6, 0.75 + (i % 2) * 0.45, 1.1 + ((i + 1) % 3) * 0.5);
+      rock.rotation.set(i * 0.3, i * 0.9, 0);
+      this.group.add(rock);
+    }
+  }
+
+  private buildReedsAndLilyPads(): void {
+    const stalkMat = new THREE.MeshStandardMaterial({ color: 0x4d7341, roughness: 0.9 });
+    const headMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.95 });
+    const padMat = new THREE.MeshStandardMaterial({ color: 0x467e46, roughness: 0.78, flatShading: true });
+
+    const stalkGeo = new THREE.CylinderGeometry(0.04, 0.055, 2.2, 5);
+    const headGeo = new THREE.CylinderGeometry(0.09, 0.09, 0.42, 6);
+    const padGeo = new THREE.CylinderGeometry(0.65, 0.65, 0.06, 9, 1, false, 0.22, Math.PI * 2 - 0.44);
+
+    // Reed clusters along the shallow cove flanking both sides of the dock
+    const clusters: Array<[number, number]> = [
+      [-6.5, 18], [-10.5, 19.5], [-14.5, 16.5], [-19, 14], [-25, 11],
+      [7.8, 18.5], [12.5, 17.5], [17.5, 15.5], [23, 12.5], [28, 9],
+      [-34, 6], [34, 4], [-42, -6], [42, -8],
+    ];
+
+    for (let c = 0; c < clusters.length; c++) {
+      const [cx, cz] = clusters[c];
+      for (let i = 0; i < 6; i++) {
+        const ox = Math.cos(i * 1.1 + c) * (0.9 + (i % 3) * 0.5);
+        const oz = Math.sin(i * 1.3 + c) * (0.8 + (i % 2) * 0.5);
+        const rx = cx + ox;
+        const rz = cz + oz;
+        if (this.getWaterDepthFt(rx, rz) > 13 || this.getWaterDepthFt(rx, rz) < 1.5) continue;
+
+        const g = new THREE.Group();
+        const stalk = new THREE.Mesh(stalkGeo, stalkMat);
+        const scaleH = 0.85 + ((i + c) % 4) * 0.18;
+        stalk.scale.y = scaleH;
+        stalk.position.y = scaleH * 0.85;
+        g.add(stalk);
+
+        if (i % 2 === 0) {
+          const head = new THREE.Mesh(headGeo, headMat);
+          head.position.y = scaleH * 1.6;
+          g.add(head);
+        }
+
+        const baseZRot = ((i % 3) - 1) * 0.08;
+        const baseXRot = (((i + c) % 3) - 1) * 0.06;
+        g.position.set(rx, -0.35, rz);
+        this.group.add(g);
+        this.reeds.push({ group: g, phase: c * 0.8 + i * 0.5, baseZRot, baseXRot });
+      }
+
+      // Floating lily pads next to reed clusters
+      for (let p = 0; p < 3; p++) {
+        const px = cx + Math.cos(p * 2.1 + c) * 2.2;
+        const pz = cz - 1.5 + Math.sin(p * 2.1 + c) * 1.6;
+        if (this.getWaterDepthFt(px, pz) < 2) continue;
+
+        const pad = new THREE.Mesh(padGeo, padMat);
+        pad.position.set(px, 0.04, pz);
+        pad.scale.setScalar(0.75 + (p % 2) * 0.35);
+        pad.rotation.y = p * 1.7 + c;
+        this.group.add(pad);
+        this.lilyPads.push({ mesh: pad, phase: p * 1.4 + c, baseY: 0.04 });
+      }
+    }
+  }
+
+  private createSoftShadowTexture(): THREE.CanvasTexture {
+    const c = document.createElement('canvas');
+    c.width = 128;
+    c.height = 64;
+    const ctx = c.getContext('2d')!;
+    const grad = ctx.createRadialGradient(64, 32, 4, 64, 32, 58);
+    grad.addColorStop(0, 'rgba(6, 16, 20, 0.72)');
+    grad.addColorStop(0.55, 'rgba(6, 16, 20, 0.32)');
+    grad.addColorStop(1, 'rgba(6, 16, 20, 0)');
+    ctx.fillStyle = grad;
+    ctx.scale(1, 0.5);
+    ctx.beginPath();
+    ctx.arc(64, 64, 58, 0, Math.PI * 2);
+    ctx.fill();
+    return new THREE.CanvasTexture(c);
+  }
+
+  /* ==========================================================================
+     DIEGETIC SURFACE TELLS & FX
+     ========================================================================== */
+
+  public spawnSplashRing(x: number, z: number, maxRadius = 2.4, color = 0xe8f6fa): void {
+    const mat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(this.ringGeo, mat);
+    mesh.position.set(x, 0.055, z);
+    mesh.scale.setScalar(0.22);
+    this.group.add(mesh);
+
+    this.rings.push({
+      mesh,
+      mat,
+      age: 0,
+      maxAge: 1.05 + maxRadius * 0.16,
+      startR: 0.22,
+      endR: maxRadius,
+    });
+  }
+
+  public spawnWaterSpray(x: number, z: number, count = 8, power = 1.0): void {
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0xf4fbff,
+      transparent: true,
+      opacity: 0.9,
+    });
+    for (let i = 0; i < count; i++) {
+      const ang = (i / count) * Math.PI * 2 + Math.random() * 0.45;
+      const spd = (1.6 + Math.random() * 2.2) * power;
+      const mesh = new THREE.Mesh(this.dropGeo, mat);
+      mesh.position.set(x, 0.12, z);
+      this.group.add(mesh);
+      this.sprays.push({
+        mesh,
+        vx: Math.cos(ang) * spd,
+        vy: (3.2 + Math.random() * 2.8) * power,
+        vz: Math.sin(ang) * spd,
+        age: 0,
+        maxAge: 0.48 + Math.random() * 0.24,
+      });
+    }
+  }
+
+  private spawnAmbientShadow(): void {
+    const x = (Math.random() * 2 - 1) * 32;
+    const z = -2 + Math.random() * 20;
+    if (this.getWaterDepthFt(x, z) < 3.5) return;
+
+    const geo = new THREE.PlaneGeometry(3.2 + Math.random() * 1.8, 1.4 + Math.random() * 0.8);
+    geo.rotateX(-Math.PI / 2);
+    const mat = new THREE.MeshBasicMaterial({
+      map: this.shadowTex,
+      transparent: true,
+      opacity: 0.0,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 0.85 + Math.random() * 0.9;
+    mesh.position.set(x, 0.032, z);
+    mesh.rotation.y = -angle;
+    this.group.add(mesh);
+
+    this.shadows.push({
+      mesh,
+      mat,
+      vx: Math.cos(angle) * speed,
+      vz: Math.sin(angle) * speed,
+      age: 0,
+      maxAge: 4.5 + Math.random() * 3.0,
+    });
+  }
+
+  public update(dt: number): void {
+    this.elapsed += dt;
+    this.waterMaterial.uniforms.uTime.value = this.elapsed;
+
+    // Gentle wind sway on reeds
+    for (const r of this.reeds) {
+      r.group.rotation.z = r.baseZRot + Math.sin(this.elapsed * 1.4 + r.phase) * 0.09;
+      r.group.rotation.x = r.baseXRot + Math.cos(this.elapsed * 1.1 + r.phase) * 0.05;
+    }
+    for (const pad of this.lilyPads) {
+      pad.mesh.position.y = pad.baseY + Math.sin(this.elapsed * 1.6 + pad.phase) * 0.035;
+    }
+
+    // Periodic ambient fish rise rings across the lake
+    this.nextAmbientRing -= dt;
+    if (this.nextAmbientRing <= 0) {
+      this.nextAmbientRing = 1.6 + Math.random() * 2.1;
+      const rx = (Math.random() * 2 - 1) * 48;
+      const rz = -56 + Math.random() * 72;
+      if (this.getWaterDepthFt(rx, rz) >= 4) {
+        this.spawnSplashRing(rx, rz, 2.2 + Math.random() * 1.6, 0xd8eff5);
+      }
+    }
+
+    // Light weed boils near the reeds
+    this.nextWeedBoil -= dt;
+    if (this.nextWeedBoil <= 0) {
+      this.nextWeedBoil = 3.2 + Math.random() * 3.0;
+      const wx = (Math.random() < 0.5 ? -1 : 1) * (8 + Math.random() * 16);
+      const wz = 12 + Math.random() * 7;
+      if (this.getWaterDepthFt(wx, wz) >= 2.5) {
+        this.spawnSplashRing(wx, wz, 1.5, 0xc9e4d8);
+      }
+    }
+
+    // Occasional vague dark blurred shadow gliding shallow
+    this.nextShadow -= dt;
+    if (this.nextShadow <= 0 && this.shadows.length < 3) {
+      this.nextShadow = 3.8 + Math.random() * 3.2;
+      this.spawnAmbientShadow();
+    }
+
+    // Update active rise/splash rings
+    for (let i = this.rings.length - 1; i >= 0; i--) {
+      const r = this.rings[i];
+      r.age += dt;
+      const t = r.age / r.maxAge;
+      if (t >= 1) {
+        this.group.remove(r.mesh);
+        r.mat.dispose();
+        this.rings.splice(i, 1);
+        continue;
+      }
+      const ease = 1 - Math.pow(1 - t, 2);
+      r.mesh.scale.setScalar(THREE.MathUtils.lerp(r.startR, r.endR, ease));
+      r.mat.opacity = 0.72 * (1 - t);
+    }
+
+    // Update gliding blurred shadow tells
+    for (let i = this.shadows.length - 1; i >= 0; i--) {
+      const s = this.shadows[i];
+      s.age += dt;
+      const t = s.age / s.maxAge;
+      if (t >= 1 || this.getWaterDepthFt(s.mesh.position.x, s.mesh.position.z) < 2.2) {
+        this.group.remove(s.mesh);
+        s.mesh.geometry.dispose();
+        s.mat.dispose();
+        this.shadows.splice(i, 1);
+        continue;
+      }
+      s.mesh.position.x += s.vx * dt;
+      s.mesh.position.z += s.vz * dt;
+      const fade = Math.sin(t * Math.PI);
+      s.mat.opacity = fade * 0.24;
+    }
+
+    // Update spray droplets
+    for (let i = this.sprays.length - 1; i >= 0; i--) {
+      const d = this.sprays[i];
+      d.age += dt;
+      if (d.age >= d.maxAge || d.mesh.position.y < -0.1) {
+        this.group.remove(d.mesh);
+        this.sprays.splice(i, 1);
+        continue;
+      }
+      d.vy -= 11.5 * dt;
+      d.mesh.position.x += d.vx * dt;
+      d.mesh.position.y += d.vy * dt;
+      d.mesh.position.z += d.vz * dt;
+      d.mesh.scale.setScalar(1 - (d.age / d.maxAge) * 0.65);
+    }
+  }
+}

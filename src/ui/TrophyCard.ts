@@ -98,7 +98,7 @@ export class TrophyCard {
     this.portraitImg.alt = record.species.name;
     this.recordBadge.style.display = record.isNewRecord ? 'inline-flex' : 'none';
     this.speciesEl.textContent = record.species.name;
-    this.metaEl.textContent = `${record.species.subtitle} • ${record.species.zoneLabel}`;
+    this.metaEl.textContent = `${record.species.subtitle} • ${record.species.zoneLabel} • ${Math.round(record.depthCaughtFt)} ft`;
     this.weightEl.textContent = `${record.weightLbs.toFixed(1)} lb`;
     this.lengthEl.textContent = `${record.lengthIn.toFixed(1)} in`;
     this.valueEl.textContent = `$${record.value}`;
