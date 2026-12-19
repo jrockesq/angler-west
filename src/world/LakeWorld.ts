@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import {
+  createInstancedGroup,
+  loadNormalizedGlb,
+  type PropTransform,
+} from './SceneryLoader';
 
 const MAX_RINGS = 48;
 const MAX_DROPLETS = 160;
@@ -124,9 +129,9 @@ export class LakeWorld {
     this.buildWater();
     this.buildDock();
     this.buildMountains();
-    this.buildPinesAndBoulders();
     this.buildReedsAndLilyPads();
     this.buildWaterFxPools();
+    void this.loadInstancedScenery();
 
     scene.add(this.group);
   }
@@ -612,29 +617,218 @@ export class LakeWorld {
     }
   }
 
-  private buildPinesAndBoulders(): void {
+  /**
+   * Loads all 15 CC0 Kenney GLB models in parallel and batches every repeated prop
+   * with THREE.InstancedMesh (1 draw call per unique mesh/material).
+   * Falls back to procedural primitives only if zero models load for a category.
+   */
+  private async loadInstancedScenery(): Promise<void> {
+    const hash = (n: number, salt: number): number => {
+      const s = Math.sin(n * 12.9898 + salt * 78.233) * 43758.5453;
+      return s - Math.floor(s);
+    };
+
+    const isDockCorridor = (x: number, z: number): boolean =>
+      Math.abs(x) < 7.8 && z > 10 && z < 48;
+
+    const isKayakLaunch = (x: number, z: number): boolean =>
+      Math.hypot(x - 3.45, z - 16.5) < 5.5;
+
+    const generatePlacements = (
+      count: number,
+      salt: number,
+      minH: number,
+      maxH: number,
+      minScale: number,
+      maxScale: number,
+      sinkY: number,
+      radiusX = 96,
+      radiusZ = 94,
+      centerZ = -12
+    ): PropTransform[] => {
+      const list: PropTransform[] = [];
+      let attempt = 0;
+      while (list.length < count && attempt < count * 14) {
+        attempt++;
+        const x = (hash(attempt, salt) * 2 - 1) * radiusX;
+        const z = (hash(attempt, salt + 3.1) * 2 - 1) * radiusZ + centerZ;
+        if (isDockCorridor(x, z) || isKayakLaunch(x, z)) continue;
+
+        const h = this.getTerrainHeight(x, z);
+        if (h < minH || h > maxH) continue;
+
+        const scale = minScale + hash(attempt, salt + 7.7) * (maxScale - minScale);
+        const rotY = hash(attempt, salt + 11.3) * Math.PI * 2;
+        list.push({ x, y: h - sinkY, z, rotY, scale });
+      }
+      return list;
+    };
+
+    // Place a couple of curated stumps & small stones flanking the dock approach
+    const stumpTransforms = generatePlacements(14, 41, 0.35, 5.2, 0.85, 1.3, 0.1, 78, 72, -8);
+    stumpTransforms.push(
+      { x: -5.4, y: this.getTerrainHeight(-5.4, 34.5) - 0.08, z: 34.5, rotY: 0.8, scale: 1.05 },
+      { x: 5.8, y: this.getTerrainHeight(5.8, 35.8) - 0.08, z: 35.8, rotY: 2.3, scale: 0.95 }
+    );
+
+    interface ModelSpec {
+      file: string;
+      category: 'tree' | 'rock';
+      height: number;
+      castShadow: boolean;
+      transforms: PropTransform[];
+    }
+
+    const specs: ModelSpec[] = [
+      // Primary forest ring & sloped banks (5 pine variants, ~150 instances)
+      {
+        file: 'tree_pineTallA_detailed.glb',
+        category: 'tree',
+        height: 8.6,
+        castShadow: true,
+        transforms: generatePlacements(34, 1, 1.1, 18.0, 0.8, 1.45, 0.18),
+      },
+      {
+        file: 'tree_pineTallC_detailed.glb',
+        category: 'tree',
+        height: 9.2,
+        castShadow: true,
+        transforms: generatePlacements(32, 5, 1.1, 18.0, 0.8, 1.45, 0.18),
+      },
+      {
+        file: 'tree_pineTallD_detailed.glb',
+        category: 'tree',
+        height: 8.8,
+        castShadow: true,
+        transforms: generatePlacements(32, 9, 1.1, 18.0, 0.8, 1.45, 0.18),
+      },
+      {
+        file: 'tree_pineRoundC.glb',
+        category: 'tree',
+        height: 6.4,
+        castShadow: true,
+        transforms: generatePlacements(28, 13, 1.1, 16.5, 0.8, 1.4, 0.18),
+      },
+      {
+        file: 'tree_pineGroundB.glb',
+        category: 'tree',
+        height: 5.8,
+        castShadow: true,
+        transforms: generatePlacements(24, 17, 1.1, 16.0, 0.8, 1.4, 0.18),
+      },
+
+      // Shoreline & camp accent trees + stumps (~48 instances)
+      {
+        file: 'tree_detailed.glb',
+        category: 'tree',
+        height: 6.5,
+        castShadow: true,
+        transforms: generatePlacements(12, 23, 0.75, 6.2, 0.85, 1.25, 0.14),
+      },
+      {
+        file: 'tree_fat_darkh.glb',
+        category: 'tree',
+        height: 5.8,
+        castShadow: true,
+        transforms: generatePlacements(10, 29, 0.75, 6.2, 0.85, 1.25, 0.14),
+      },
+      {
+        file: 'tree_small.glb',
+        category: 'tree',
+        height: 3.8,
+        castShadow: true,
+        transforms: generatePlacements(12, 35, 0.65, 5.8, 0.82, 1.25, 0.14),
+      },
+      {
+        file: 'stump_old.glb',
+        category: 'tree',
+        height: 0.95,
+        castShadow: true,
+        transforms: stumpTransforms,
+      },
+
+      // Rock outcrops & edge boulders (6 variants, ~92 instances)
+      {
+        file: 'rock_tallC.glb',
+        category: 'rock',
+        height: 4.0,
+        castShadow: true,
+        transforms: generatePlacements(10, 51, 0.35, 9.5, 0.85, 1.45, 0.25, 88, 84, -14),
+      },
+      {
+        file: 'rock_tallF.glb',
+        category: 'rock',
+        height: 4.4,
+        castShadow: true,
+        transforms: generatePlacements(10, 57, 0.35, 9.5, 0.85, 1.45, 0.25, 88, 84, -14),
+      },
+      {
+        file: 'rock_tallI.glb',
+        category: 'rock',
+        height: 3.8,
+        castShadow: true,
+        transforms: generatePlacements(8, 61, 0.35, 9.5, 0.85, 1.45, 0.25, 88, 84, -14),
+      },
+      {
+        file: 'stone_largeD.glb',
+        category: 'rock',
+        height: 1.7,
+        castShadow: false,
+        transforms: generatePlacements(20, 67, -0.85, 1.8, 0.85, 1.35, 0.12, 82, 76, -18),
+      },
+      {
+        file: 'stone_largeF.glb',
+        category: 'rock',
+        height: 1.9,
+        castShadow: false,
+        transforms: generatePlacements(20, 73, -0.85, 1.8, 0.85, 1.35, 0.12, 82, 76, -18),
+      },
+      {
+        file: 'stone_smallD.glb',
+        category: 'rock',
+        height: 0.78,
+        castShadow: false,
+        transforms: generatePlacements(24, 79, -0.55, 1.6, 0.75, 1.3, 0.08, 80, 74, -18),
+      },
+    ];
+
+    const results = await Promise.all(
+      specs.map(async (spec) => ({
+        spec,
+        parts: await loadNormalizedGlb(`assets/models/${spec.file}`, spec.height),
+      }))
+    );
+
+    let loadedTrees = 0;
+    let loadedRocks = 0;
+
+    for (const { spec, parts } of results) {
+      if (!parts || spec.transforms.length === 0) continue;
+      this.group.add(createInstancedGroup(parts, spec.transforms, spec.castShadow));
+      if (spec.category === 'tree') loadedTrees++;
+      else loadedRocks++;
+    }
+
+    if (loadedTrees === 0) this.buildFallbackTrees();
+    if (loadedRocks === 0) this.buildFallbackBoulders();
+  }
+
+  private buildFallbackTrees(): void {
     const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c4028, roughness: 0.95, flatShading: true });
     const leafDark = new THREE.MeshStandardMaterial({ color: 0x264835, roughness: 0.9, flatShading: true });
     const leafMid = new THREE.MeshStandardMaterial({ color: 0x315c41, roughness: 0.9, flatShading: true });
-    const rockMat = new THREE.MeshStandardMaterial({ color: 0x7a7e7b, roughness: 0.92, flatShading: true });
 
     const trunkGeo = new THREE.CylinderGeometry(0.24, 0.34, 2.4, 6);
     const cone1Geo = new THREE.ConeGeometry(2.1, 3.6, 6);
     const cone2Geo = new THREE.ConeGeometry(1.55, 3.1, 6);
     const cone3Geo = new THREE.ConeGeometry(0.95, 2.4, 6);
-    const rockGeo = new THREE.DodecahedronGeometry(1.0, 0);
 
     let placed = 0;
     for (let i = 0; i < 320 && placed < 95; i++) {
-      // Deterministic pseudo-random distribution around the shoreline banks
       const s1 = Math.sin(i * 12.9898) * 43758.5453;
       const s2 = Math.sin(i * 78.233 + 1.4) * 43758.5453;
-      const rx = (s1 - Math.floor(s1)) * 2 - 1;
-      const rz = (s2 - Math.floor(s2)) * 2 - 1;
-      const x = rx * 92;
-      const z = rz * 90 - 12;
-
-      // Keep clear corridor directly behind the dock for clean camera sightline
+      const x = ((s1 - Math.floor(s1)) * 2 - 1) * 92;
+      const z = ((s2 - Math.floor(s2)) * 2 - 1) * 90 - 12;
       if (Math.abs(x) < 7.5 && z > 18 && z < 48) continue;
 
       const h = this.getTerrainHeight(x, z);
@@ -667,8 +861,12 @@ export class LakeWorld {
       this.group.add(tree);
       placed++;
     }
+  }
 
-    // Scattered shoreline boulders
+  private buildFallbackBoulders(): void {
+    const rockMat = new THREE.MeshStandardMaterial({ color: 0x7a7e7b, roughness: 0.92, flatShading: true });
+    const rockGeo = new THREE.DodecahedronGeometry(1.0, 0);
+
     for (let i = 0; i < 28; i++) {
       const ang = (i / 28) * Math.PI * 2 + 0.18;
       const dist = 66 + ((i * 13) % 14);
