@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {
   rollCatchAtDepth,
   type BaitId,
@@ -12,15 +13,30 @@ export type LureAction = 'SINKING' | 'DIVING' | 'PAUSED' | 'TWITCH';
 
 type FishAIState = 'CRUISE' | 'CURIOUS' | 'FOLLOW' | 'STRIKE';
 
+interface HeroModelPart {
+  geometry: THREE.BufferGeometry;
+  material: THREE.Material | THREE.Material[];
+}
+
+interface HeroSwimUniforms {
+  uWagPhase: { value: number };
+  uWagAmp: { value: number };
+  uHalfLen: { value: number };
+  uBodyLen: { value: number };
+}
+
 interface UnderwaterFishActor {
   species: FishSpeciesConfig;
   root: THREE.Group;
-  mesh: THREE.Mesh;
-  geometry: THREE.PlaneGeometry;
-  material: THREE.MeshStandardMaterial;
-  baseX: Float32Array;
-  normT: Float32Array; // 0 = snout (+Z), 1 = tail (-Z)
   bodyLen: number;
+  sizeScale: number;
+  // Style 3 flexing plane fields (null when using 3D hero FBX)
+  geometry: THREE.PlaneGeometry | null;
+  baseX: Float32Array | null;
+  normT: Float32Array | null; // 0 = snout (+Z), 1 = tail (-Z)
+  // 3D hero FBX fields (null when using Style 3 plane)
+  heroUniforms: HeroSwimUniforms | null;
+  clonedMaterials: THREE.Material[];
   pos: THREE.Vector3;
   yaw: number;
   speed: number;
@@ -70,6 +86,7 @@ export class LureRetrieve {
 
   private readonly world: LakeWorld;
   private readonly swimTextures: Map<FishSpeciesId, THREE.Texture>;
+  private readonly heroModels = new Map<FishSpeciesId, HeroModelPart[]>();
   private readonly onStrike: (species: FishSpeciesConfig) => void;
 
   // Crankbait lure
@@ -106,6 +123,112 @@ export class LureRetrieve {
     this.buildCrankbait();
     this.group.visible = false;
     scene.add(this.group);
+
+    void this.preloadHeroModel(
+      'rainbow_trout',
+      'assets/models/fish/rainbow_trout.glb',
+      SPECIES_LENGTH.rainbow_trout
+    );
+  }
+
+  /**
+   * Loads a GLB hero fish model, auto-orients snout along +Z and dorsal along +Y,
+   * centers it at the origin, and scales it proportionally to `targetLength`.
+   */
+  private async preloadHeroModel(
+    speciesId: FishSpeciesId,
+    url: string,
+    targetLength: number
+  ): Promise<void> {
+    try {
+      const loader = new GLTFLoader();
+      const gltf = await loader.loadAsync(url);
+      const model = gltf.scene;
+      model.updateMatrixWorld(true);
+
+      const rawBox = new THREE.Box3().setFromObject(model);
+      if (rawBox.isEmpty()) return;
+      const rawSize = rawBox.getSize(new THREE.Vector3());
+
+      // Align longest axis with Z (nose-to-tail)
+      const orient = new THREE.Matrix4();
+      if (rawSize.x >= rawSize.z && rawSize.x >= rawSize.y) {
+        orient.makeRotationY(-Math.PI / 2);
+      } else if (rawSize.y >= rawSize.x && rawSize.y >= rawSize.z) {
+        orient.makeRotationX(Math.PI / 2);
+      }
+
+      const rawParts: Array<{ geo: THREE.BufferGeometry; mat: THREE.Material | THREE.Material[] }> = [];
+      const combined = new THREE.Box3();
+      model.traverse((obj) => {
+        if (!(obj instanceof THREE.Mesh)) return;
+        const geo = obj.geometry.clone();
+        geo.applyMatrix4(obj.matrixWorld);
+        geo.applyMatrix4(orient);
+        geo.computeBoundingBox();
+        if (geo.boundingBox) combined.union(geo.boundingBox);
+        rawParts.push({ geo, mat: obj.material });
+      });
+      if (rawParts.length === 0 || combined.isEmpty()) return;
+
+      // Ensure thinnest axis is X (width) and dorsal/height is Y
+      const midSize = combined.getSize(new THREE.Vector3());
+      if (midSize.y < midSize.x) {
+        const rollFix = new THREE.Matrix4().makeRotationZ(Math.PI / 2);
+        combined.makeEmpty();
+        for (const p of rawParts) {
+          p.geo.applyMatrix4(rollFix);
+          p.geo.computeBoundingBox();
+          if (p.geo.boundingBox) combined.union(p.geo.boundingBox);
+        }
+      }
+
+      // Center at origin before checking nose-vs-tail taper
+      const center = combined.getCenter(new THREE.Vector3());
+      let posWidthSum = 0;
+      let posCount = 0;
+      let negWidthSum = 0;
+      let negCount = 0;
+
+      for (const p of rawParts) {
+        p.geo.translate(-center.x, -center.y, -center.z);
+        const pos = p.geo.attributes.position as THREE.BufferAttribute;
+        const step = Math.max(1, Math.floor(pos.count / 600));
+        for (let i = 0; i < pos.count; i += step) {
+          const z = pos.getZ(i);
+          const absX = Math.abs(pos.getX(i));
+          if (z > 0) {
+            posWidthSum += absX;
+            posCount++;
+          } else {
+            negWidthSum += absX;
+            negCount++;
+          }
+        }
+      }
+
+      // Thicker half is the head/snout -> ensure it points along +Z
+      const avgPosW = posCount > 0 ? posWidthSum / posCount : 0;
+      const avgNegW = negCount > 0 ? negWidthSum / negCount : 0;
+      const flipZ = avgNegW > avgPosW ? new THREE.Matrix4().makeRotationY(Math.PI) : null;
+
+      const finalSize = combined.getSize(new THREE.Vector3());
+      const unitScale = targetLength / Math.max(0.01, finalSize.z);
+
+      const parts: HeroModelPart[] = rawParts.map((p) => {
+        if (flipZ) p.geo.applyMatrix4(flipZ);
+        p.geo.scale(unitScale, unitScale, unitScale);
+        if (!p.geo.attributes.normal) {
+          p.geo.computeVertexNormals();
+        }
+        p.geo.computeBoundingSphere();
+        return { geometry: p.geo, material: p.mat };
+      });
+
+      this.heroModels.set(speciesId, parts);
+    } catch {
+      // Missing or unparseable GLB gracefully stays on the flexing Style 3 plane fallback
+    }
   }
 
   private buildCrankbait(): void {
@@ -215,6 +338,12 @@ export class LureRetrieve {
   }
 
   private applySpineFlex(actor: UnderwaterFishActor, wagAmp: number): void {
+    if (actor.heroUniforms) {
+      actor.heroUniforms.uWagPhase.value = actor.wagPhase;
+      actor.heroUniforms.uWagAmp.value = wagAmp / Math.max(0.01, actor.sizeScale);
+      return;
+    }
+    if (!actor.geometry || !actor.baseX || !actor.normT) return;
     const posAttr = actor.geometry.attributes.position as THREE.BufferAttribute;
     for (let i = 0; i < posAttr.count; i++) {
       const t = actor.normT[i];
@@ -223,6 +352,84 @@ export class LureRetrieve {
       posAttr.setX(i, actor.baseX[i] + bend);
     }
     posAttr.needsUpdate = true;
+  }
+
+  /**
+   * Instantiates a normalized 3D hero FBX fish sharing geometry with a per-actor
+   * GPU head-anchored quadratic sine-wave swim shader (0 CPU vertex loops/frame).
+   */
+  private buildHeroFishActor(
+    species: FishSpeciesConfig,
+    parts: HeroModelPart[]
+  ): {
+    root: THREE.Group;
+    bodyLen: number;
+    sizeScale: number;
+    heroUniforms: HeroSwimUniforms;
+    clonedMaterials: THREE.Material[];
+  } {
+    const baseLen = SPECIES_LENGTH[species.id];
+    const sizeScale = 0.9 + Math.random() * 0.26;
+    const bodyLen = baseLen * sizeScale;
+    const heroUniforms: HeroSwimUniforms = {
+      uWagPhase: { value: 0 },
+      uWagAmp: { value: 0.08 * baseLen },
+      uHalfLen: { value: baseLen * 0.5 },
+      uBodyLen: { value: baseLen },
+    };
+
+    const tint = new THREE.Color(0x98c2c0);
+    const clonedMaterials: THREE.Material[] = [];
+    const root = new THREE.Group();
+
+    const patchMaterial = (src: THREE.Material): THREE.Material => {
+      const m = src.clone();
+      if ('fog' in m) m.fog = true;
+      if ('color' in m && m.color instanceof THREE.Color) {
+        m.color.multiply(tint);
+      }
+      if ('emissive' in m && m.emissive instanceof THREE.Color) {
+        m.emissive.setHex(0x000000);
+      }
+      if ('roughness' in m && typeof m.roughness === 'number') {
+        m.roughness = Math.max(m.roughness, 0.55);
+      }
+      m.customProgramCacheKey = () => 'aw-hero-fish-swim-v1';
+      m.onBeforeCompile = (shader) => {
+        shader.uniforms.uWagPhase = heroUniforms.uWagPhase;
+        shader.uniforms.uWagAmp = heroUniforms.uWagAmp;
+        shader.uniforms.uHalfLen = heroUniforms.uHalfLen;
+        shader.uniforms.uBodyLen = heroUniforms.uBodyLen;
+        shader.vertexShader = shader.vertexShader
+          .replace(
+            '#include <common>',
+            `#include <common>
+            uniform float uWagPhase;
+            uniform float uWagAmp;
+            uniform float uHalfLen;
+            uniform float uBodyLen;`
+          )
+          .replace(
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+            float fishT = clamp((uHalfLen - transformed.z) / max(0.001, uBodyLen), 0.0, 1.0);
+            transformed.x += sin(uWagPhase - fishT * 5.2) * uWagAmp * (fishT * fishT);`
+          );
+      };
+      clonedMaterials.push(m);
+      return m;
+    };
+
+    for (const part of parts) {
+      const mat = Array.isArray(part.material)
+        ? part.material.map(patchMaterial)
+        : patchMaterial(part.material);
+      const mesh = new THREE.Mesh(part.geometry, mat);
+      root.add(mesh);
+    }
+
+    root.scale.setScalar(sizeScale);
+    return { root, bodyLen, sizeScale, heroUniforms, clonedMaterials };
   }
 
   public start(landingPos: THREE.Vector3, anglerPos: THREE.Vector3, baitId: BaitId): void {
@@ -253,7 +460,33 @@ export class LureRetrieve {
 
     for (let i = 0; i < fishCount; i++) {
       const species = rollCatchAtDepth(depthFt, baitId);
-      const built = this.buildFlexingFishMesh(species);
+      const heroParts = this.heroModels.get(species.id);
+
+      let actorRoot: THREE.Group;
+      let actorBodyLen: number;
+      let actorSizeScale = 1;
+      let actorGeo: THREE.PlaneGeometry | null = null;
+      let actorBaseX: Float32Array | null = null;
+      let actorNormT: Float32Array | null = null;
+      let actorHeroUniforms: HeroSwimUniforms | null = null;
+      let actorClonedMats: THREE.Material[] = [];
+
+      if (heroParts && heroParts.length > 0) {
+        const hero = this.buildHeroFishActor(species, heroParts);
+        actorRoot = hero.root;
+        actorBodyLen = hero.bodyLen;
+        actorSizeScale = hero.sizeScale;
+        actorHeroUniforms = hero.heroUniforms;
+        actorClonedMats = hero.clonedMaterials;
+      } else {
+        const built = this.buildFlexingFishMesh(species);
+        actorRoot = built.root;
+        actorBodyLen = built.bodyLen;
+        actorGeo = built.geometry;
+        actorBaseX = built.baseX;
+        actorNormT = built.normT;
+        actorClonedMats = [built.material];
+      }
 
       // Spread spawns further out in the hazy sightline rather than on top of the splash
       const side = (i % 2 === 0 ? -1 : 1) * (4.5 + Math.random() * 5.0);
@@ -264,21 +497,22 @@ export class LureRetrieve {
       const bedY = this.world.getTerrainHeight(fx, fz);
       const fy = clamp(-1.3 - Math.random() * 2.2, Math.min(-0.95, bedY + 0.75), -0.85);
 
-      built.root.position.set(fx, fy, fz);
+      actorRoot.position.set(fx, fy, fz);
       const yaw = Math.random() * Math.PI * 2;
-      built.root.rotation.y = yaw;
-      this.group.add(built.root);
+      actorRoot.rotation.y = yaw;
+      this.group.add(actorRoot);
 
       const actor: UnderwaterFishActor = {
         species,
-        root: built.root,
-        mesh: built.mesh,
-        geometry: built.geometry,
-        material: built.material,
-        baseX: built.baseX,
-        normT: built.normT,
-        bodyLen: built.bodyLen,
-        pos: built.root.position,
+        root: actorRoot,
+        bodyLen: actorBodyLen,
+        sizeScale: actorSizeScale,
+        geometry: actorGeo,
+        baseX: actorBaseX,
+        normT: actorNormT,
+        heroUniforms: actorHeroUniforms,
+        clonedMaterials: actorClonedMats,
+        pos: actorRoot.position,
         yaw,
         speed: 1.2,
         state: 'CRUISE',
@@ -292,7 +526,7 @@ export class LureRetrieve {
         patrolTimer: 2.0 + Math.random() * 2.4,
         wagPhase: Math.random() * Math.PI * 2,
       };
-      this.applySpineFlex(actor, 0.08 * built.bodyLen);
+      this.applySpineFlex(actor, 0.08 * actorBodyLen);
       this.fishActors.push(actor);
     }
   }
@@ -309,8 +543,8 @@ export class LureRetrieve {
   private clearFishActors(): void {
     for (const actor of this.fishActors) {
       this.group.remove(actor.root);
-      actor.geometry.dispose();
-      actor.material.dispose();
+      if (actor.geometry) actor.geometry.dispose();
+      for (const m of actor.clonedMaterials) m.dispose();
     }
     this.fishActors = [];
   }
