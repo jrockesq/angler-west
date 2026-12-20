@@ -63,6 +63,12 @@ const SPECIES_LENGTH: Record<FishSpeciesId, number> = {
   white_sturgeon: 3.0,
 };
 
+const HERO_MODEL_URLS: Partial<Record<FishSpeciesId, string>> = {
+  rainbow_trout: 'assets/models/fish/rainbow_trout.glb',
+  largemouth_bass: 'assets/models/fish/largemouth_bass.glb',
+  white_sturgeon: 'assets/models/fish/white_sturgeon.glb',
+};
+
 const SPECIES_FALLBACK_TINT: Record<FishSpeciesId, number> = {
   rainbow_trout: 0x6f9e95,
   largemouth_bass: 0x4f7854,
@@ -132,11 +138,9 @@ export class LureRetrieve {
     this.group.visible = false;
     scene.add(this.group);
 
-    void this.preloadHeroModel(
-      'rainbow_trout',
-      'assets/models/fish/rainbow_trout.glb',
-      SPECIES_LENGTH.rainbow_trout
-    );
+    for (const [speciesId, url] of Object.entries(HERO_MODEL_URLS) as Array<[FishSpeciesId, string]>) {
+      void this.preloadHeroModel(speciesId, url, SPECIES_LENGTH[speciesId]);
+    }
   }
 
   /**
