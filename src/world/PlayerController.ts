@@ -176,6 +176,8 @@ export class PlayerController {
   private rodShake = 0;
   private castCharge = 0;
   private castRelease = 0;
+  private walkRodBlend = 0;
+  private kayakCastBlend = 0;
   private walkPhase = 0;
   private elapsed = 0;
 
@@ -183,6 +185,11 @@ export class PlayerController {
   private readonly world: LakeWorld;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly tmpVec = new THREE.Vector3();
+  private readonly tmpDir = new THREE.Vector3();
+  private readonly tmpWorldQuat = new THREE.Quaternion();
+  private readonly tmpAnglerQuat = new THREE.Quaternion();
+  private readonly tmpTargetQuat = new THREE.Quaternion();
+  private readonly negX = new THREE.Vector3(-1, 0, 0);
 
   constructor(scene: THREE.Scene, camera: THREE.PerspectiveCamera, world: LakeWorld) {
     this.scene = scene;
@@ -685,6 +692,46 @@ export class PlayerController {
       this.glbRodFlexQuat.setFromEuler(this.glbRodFlexEuler);
       this.glbRodGroup.quaternion.copy(this.glbRodBaseQuat).multiply(this.glbRodFlexQuat);
 
+      // Smoothly blend rod carry angle when walking or casting from a boat
+      const targetWalkBlend = this.currentAnim === 'walk' ? 1 : 0;
+      const targetKayakBlend = this.mode === 'KAYAK' && this.glbRodGroup.visible ? 1 : 0;
+      this.walkRodBlend = lerp(this.walkRodBlend, targetWalkBlend, Math.min(1, dt * 8));
+      this.kayakCastBlend = lerp(this.kayakCastBlend, targetKayakBlend, Math.min(1, dt * 8));
+
+      if (
+        this.glbRodGroup.visible &&
+        this.rodMountedOnBone &&
+        this.handRodMount &&
+        (this.walkRodBlend > 0.001 || this.kayakCastBlend > 0.001)
+      ) {
+        this.anglerGroup.updateMatrixWorld(true);
+        this.anglerGroup.getWorldQuaternion(this.tmpAnglerQuat);
+        this.handRodMount.getWorldQuaternion(this.tmpWorldQuat);
+        this.tmpWorldQuat.invert();
+
+        if (this.walkRodBlend > 0.001) {
+          // Carry rod angled safely upward/forward (~52° up) so it clears dock & grass
+          this.tmpDir.set(0.12, 0.79, -0.6).normalize().applyQuaternion(this.tmpAnglerQuat);
+          this.tmpTargetQuat.setFromUnitVectors(this.negX, this.tmpDir);
+          this.tmpTargetQuat.premultiply(this.tmpWorldQuat);
+          this.glbRodGroup.quaternion.slerp(this.tmpTargetQuat, this.walkRodBlend);
+        }
+
+        if (this.kayakCastBlend > 0.001) {
+          // Keep kayak rod aimed cleanly forward over the bow (-Z), no left-shoulder swing
+          const lift = clamp(
+            0.6 + this.castCharge * 0.45 - this.castRelease * 0.35 - this.rodBend * 0.25 + vib * 0.5,
+            0.18,
+            1.15
+          );
+          const lat = 0.05 + this.rodLateral * 0.28;
+          this.tmpDir.set(lat, lift, -0.82).normalize().applyQuaternion(this.tmpAnglerQuat);
+          this.tmpTargetQuat.setFromUnitVectors(this.negX, this.tmpDir);
+          this.tmpTargetQuat.premultiply(this.tmpWorldQuat);
+          this.glbRodGroup.quaternion.slerp(this.tmpTargetQuat, this.kayakCastBlend);
+        }
+      }
+
       if (!this.rodMountedOnBone) {
         // Sync local fallback fishing line anchor directly to the flipped (-X) rod tip
         this.anglerRig.rodTipLocal
@@ -812,11 +859,10 @@ export class PlayerController {
       this.rodLateral * -0.16
     );
 
-    // Docked vessel bobs gently on actual surface waves
+    // Docked vessel bobs gently on actual surface waves (hide paddle when stowed/idle)
     this.applyKayakWavePose(0);
     if (!this.boatRig.isMotorized) {
-      this.boatRig.propOrPaddle.position.set(0, 0.92, -0.45);
-      this.boatRig.propOrPaddle.rotation.set(0.1, 0, 0);
+      this.boatRig.propOrPaddle.visible = false;
     }
     this.boatRig.wakeMat.opacity = 0;
   }
@@ -935,7 +981,8 @@ export class PlayerController {
       }
       this.anglerRig.rodPivot.rotation.set(rodSwingX, 0, this.rodLateral * -0.16);
     } else if (isPaddling) {
-      // Smooth alternating paddle stroke proportional to thrust
+      // Show & animate paddle only while actively moving/paddling
+      this.boatRig.propOrPaddle.visible = true;
       const strokeDir = throttle < 0 ? -1 : 1;
       const strokeRate = 2.6 + Math.min(3.8, this.speed * 0.4);
       this.paddlePhase += dt * strokeRate * strokeDir;
@@ -959,9 +1006,8 @@ export class PlayerController {
       this.anglerRig.rodPivot.position.set(-0.34, 0.42, 0.98);
       this.anglerRig.rodPivot.rotation.set(-0.52, -0.35, 0.18);
     } else {
-      // Rest paddle cleanly across lap mount while fishing / stopped
-      this.boatRig.propOrPaddle.position.set(0, 0.62, -0.58);
-      this.boatRig.propOrPaddle.rotation.set(0.08, 0, 0);
+      // Hide paddle bar while stopped/idle/casting so it never cuts across the angler's back
+      this.boatRig.propOrPaddle.visible = false;
 
       const rodSwingX = this.castCharge * 0.78 - this.castRelease * 0.45;
       this.anglerRig.bodyGroup.rotation.set(castPitch, 0, 0);
@@ -1051,8 +1097,9 @@ export class PlayerController {
     const rightX = Math.cos(this.camYaw);
     const rightZ = -Math.sin(this.camYaw);
 
-    const horiz = Math.cos(this.camPitch) * this.camDist;
-    const vert = Math.sin(this.camPitch) * this.camDist + (this.mode === 'KAYAK' ? 1.55 : 2.15);
+    const effectiveDist = this.mode === 'KAYAK' ? Math.max(this.camDist, 9.2) : this.camDist;
+    const horiz = Math.cos(this.camPitch) * effectiveDist;
+    const vert = Math.sin(this.camPitch) * effectiveDist + 2.15;
     const shoulderOffset = 1.15;
 
     const desiredX = this.position.x + backX * horiz + rightX * shoulderOffset;
@@ -1062,6 +1109,17 @@ export class PlayerController {
 
     this.tmpVec.set(desiredX, desiredY, desiredZ);
     this.currentCamPos.lerp(this.tmpVec, Math.min(1, dt * 7.5));
+
+    // Keep camera arcing over the kayak & rear milk crate when returning from underwater lure cam
+    if (this.mode === 'KAYAK') {
+      const horizToBoat = Math.hypot(
+        this.currentCamPos.x - this.position.x,
+        this.currentCamPos.z - this.position.z
+      );
+      if (horizToBoat < 3.8) {
+        this.currentCamPos.y = Math.max(this.currentCamPos.y, this.position.y + 2.35);
+      }
+    }
 
     let lookX = this.position.x - backX * 7.5 + rightX * 0.45;
     let lookY = this.position.y + (this.mode === 'KAYAK' ? 1.15 : 1.55);
