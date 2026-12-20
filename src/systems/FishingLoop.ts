@@ -12,18 +12,24 @@ import {
 import type { GearConfig } from '../data/gearData';
 import type { LakeWorld } from '../world/LakeWorld';
 import type { PlayerController } from '../world/PlayerController';
+import { LureRetrieve, type ChaseStatus } from './LureRetrieve';
+
+export type RetrieveCamMode = 'SEGA_LURE' | 'SURFACE';
 
 export type FishingState =
   | 'IDLE'
   | 'CHARGING'
   | 'CASTING'
   | 'WAITING'
+  | 'RETRIEVING'
   | 'BITE'
   | 'FIGHTING'
   | 'LANDED';
 
 export interface FishingHudSnapshot {
   state: FishingState;
+  camMode: RetrieveCamMode;
+  chaseStatus: ChaseStatus;
   chargePower: number;
   tension: number;
   staminaPct: number;
@@ -54,12 +60,16 @@ function clamp(v: number, min: number, max: number): number {
  */
 export class FishingLoop {
   public state: FishingState = 'IDLE';
+  public camMode: RetrieveCamMode = 'SEGA_LURE';
 
   private readonly scene: THREE.Scene;
   private readonly world: LakeWorld;
   private readonly player: PlayerController;
   private readonly soundFx: SoundFx;
   private readonly callbacks: FishingLoopCallbacks;
+  private readonly lureRetrieve: LureRetrieve;
+  private lastActionUpTime = -10;
+  private fromRetrieveStrike = false;
 
   // 3D fishing visual actors
   private readonly bobberGroup = new THREE.Group();
@@ -174,6 +184,49 @@ export class FishingLoop {
     this.breachSprite = new THREE.Sprite(this.breachMat);
     this.breachSprite.visible = false;
     scene.add(this.breachSprite);
+
+    this.lureRetrieve = new LureRetrieve(scene, world, (species) => {
+      this.handleUnderwaterStrike(species);
+    });
+  }
+
+  public toggleCamMode(): RetrieveCamMode {
+    this.camMode = this.camMode === 'SEGA_LURE' ? 'SURFACE' : 'SEGA_LURE';
+    return this.camMode;
+  }
+
+  public onTwitch(): void {
+    if (this.state === 'RETRIEVING') {
+      this.lureRetrieve.triggerTwitch();
+      this.rodTwitch = 0.7;
+      this.soundFx.playNibble();
+    }
+  }
+
+  public isUnderwaterCamActive(): boolean {
+    if (this.camMode !== 'SEGA_LURE') return false;
+    if (this.state === 'RETRIEVING') return true;
+    return this.state === 'BITE' && this.fromRetrieveStrike;
+  }
+
+  public getUnderwaterCamera(): { pos: THREE.Vector3; lookAt: THREE.Vector3 } | null {
+    if (!this.isUnderwaterCamActive() || !this.lureRetrieve.active) return null;
+    return this.lureRetrieve.getCameraRig(this.player.position);
+  }
+
+  private handleUnderwaterStrike(species: FishSpeciesConfig): void {
+    if (this.state !== 'RETRIEVING') return;
+    this.currentSpecies = species;
+    this.currentSpecimen = rollFishSpecimen(species);
+    const lurePos = this.lureRetrieve.getLurePosition();
+    this.bobberPos.set(lurePos.x, 0.04, lurePos.z);
+    this.fromRetrieveStrike = true;
+    this.state = 'BITE';
+    this.biteTimer = 1.6;
+    this.rodTwitch = 1.0;
+    this.soundFx.playBite();
+    this.world.spawnSplashRing(lurePos.x, lurePos.z, 3.8, 0xffffff);
+    this.world.spawnWaterSpray(lurePos.x, lurePos.z, 10, 1.1);
   }
 
   private preloadFishTextures(): void {
@@ -212,6 +265,9 @@ export class FishingLoop {
     if (this.state === 'WAITING' || this.state === 'BITE' || this.state === 'CASTING') {
       return this.tmpFocus.copy(this.bobberPos);
     }
+    if (this.state === 'RETRIEVING') {
+      return this.tmpFocus.copy(this.lureRetrieve.getLurePosition());
+    }
     if (this.state === 'FIGHTING') {
       return this.tmpFocus.copy(this.fishWorldPos);
     }
@@ -221,6 +277,8 @@ export class FishingLoop {
   public getSnapshot(): FishingHudSnapshot {
     return {
       state: this.state,
+      camMode: this.camMode,
+      chaseStatus: this.state === 'RETRIEVING' ? this.lureRetrieve.getFollowStatus() : 'NONE',
       chargePower: this.chargePower,
       tension: this.tension,
       staminaPct: this.maxStamina > 0 ? clamp((this.stamina / this.maxStamina) * 100, 0, 100) : 0,
@@ -256,6 +314,14 @@ export class FishingLoop {
       return;
     }
 
+    if (this.state === 'RETRIEVING') {
+      // Quick release-and-tap gives the crankbait a crisp arcade twitch!
+      if (this.elapsed - this.lastActionUpTime > 0.08 && this.elapsed - this.lastActionUpTime < 0.75) {
+        this.onTwitch();
+      }
+      return;
+    }
+
     if (this.state === 'BITE') {
       this.setHook();
     }
@@ -263,6 +329,7 @@ export class FishingLoop {
 
   public onActionUp(): void {
     this.isHoldingCastOrReel = false;
+    this.lastActionUpTime = this.elapsed;
     if (this.state === 'CHARGING') {
       this.releaseCast();
     }
@@ -275,10 +342,12 @@ export class FishingLoop {
     this.redlineTimer = 0;
     this.isSurging = false;
     this.isRevealed = false;
+    this.fromRetrieveStrike = false;
     this.breachActive = false;
     this.breachSprite.visible = false;
     this.bobberGroup.visible = false;
     this.lineMesh.visible = false;
+    this.lureRetrieve.stop();
     this.currentSpecies = null;
     this.currentSpecimen = null;
     this.castReleasePulse = 0;
@@ -317,6 +386,8 @@ export class FishingLoop {
     }
 
     this.state = 'FIGHTING';
+    this.lureRetrieve.stop();
+    this.fromRetrieveStrike = false;
     this.fishWorldPos.set(this.bobberPos.x, 0.05, this.bobberPos.z);
     this.maxStamina = this.currentSpecies.maxStamina * (0.85 + this.currentSpecimen.sizeRatio * 0.42);
     this.stamina = this.maxStamina;
@@ -406,17 +477,40 @@ export class FishingLoop {
 
           this.bobberDepthFt = depth;
           this.bobberPos.y = 0.05;
-          this.state = 'WAITING';
           this.soundFx.playSplash(0.85);
           this.world.spawnSplashRing(this.bobberPos.x, this.bobberPos.z, 2.5);
           this.world.spawnWaterSpray(this.bobberPos.x, this.bobberPos.z, 6, 0.7);
 
-          // Hidden probability roll weighted by actual water depth + equipped bait
-          this.currentSpecies = rollCatchAtDepth(depth, this.callbacks.getBait());
-          this.currentSpecimen = rollFishSpecimen(this.currentSpecies);
-          this.nibbleCount = 0;
-          this.maxNibbles = 1 + Math.floor(Math.random() * 3);
-          this.waitTimer = 1.6 + Math.random() * 2.2;
+          if (this.camMode === 'SEGA_LURE') {
+            this.state = 'RETRIEVING';
+            this.fromRetrieveStrike = false;
+            this.bobberGroup.visible = false;
+            this.lureRetrieve.start(this.bobberPos, this.player.position, this.callbacks.getBait());
+          } else {
+            this.state = 'WAITING';
+            // Hidden probability roll weighted by actual water depth + equipped bait
+            this.currentSpecies = rollCatchAtDepth(depth, this.callbacks.getBait());
+            this.currentSpecimen = rollFishSpecimen(this.currentSpecies);
+            this.nibbleCount = 0;
+            this.maxNibbles = 1 + Math.floor(Math.random() * 3);
+            this.waitTimer = 1.6 + Math.random() * 2.2;
+          }
+        }
+        break;
+      }
+
+      case 'RETRIEVING': {
+        const returned = this.lureRetrieve.update(dt, this.isHoldingCastOrReel, this.player.position);
+        const lurePos = this.lureRetrieve.getLurePosition();
+        this.bobberDepthFt = Math.max(this.bobberDepthFt, this.world.getWaterDepthFt(lurePos.x, lurePos.z));
+        this.player.setRodBend(this.isHoldingCastOrReel ? 0.22 + this.rodTwitch * 0.25 : this.rodTwitch * 0.25, 0, 0);
+        this.updateFishingLine(lurePos, this.isHoldingCastOrReel ? 0.14 : 0.48, 0);
+        if (this.isHoldingCastOrReel && !this.lureRetrieve.isHitStopActive()) {
+          this.soundFx.playReelTick(0.18);
+        }
+        if (returned) {
+          this.callbacks.onToast('Lure retrieved — cast again!', false);
+          this.resetToIdle();
         }
         break;
       }
@@ -454,17 +548,29 @@ export class FishingLoop {
 
       case 'BITE': {
         this.biteTimer -= dt;
-        this.bobberPos.y = -0.32 + Math.sin(this.elapsed * 28) * 0.06;
-        this.bobberGroup.position.copy(this.bobberPos);
-        this.player.setRodBend(0.65, Math.sin(this.elapsed * 26) * 0.18, 0.5);
-        this.updateFishingLine(this.bobberPos, 0.12, 0.65);
+        if (this.fromRetrieveStrike) {
+          this.lureRetrieve.update(dt, false, this.player.position);
+          const lp = this.lureRetrieve.getLurePosition();
+          this.updateFishingLine(lp, 0.08, 0.7);
+          this.player.setRodBend(0.75, Math.sin(this.elapsed * 28) * 0.2, 0.65);
+        } else {
+          this.bobberPos.y = -0.32 + Math.sin(this.elapsed * 28) * 0.06;
+          this.bobberGroup.position.copy(this.bobberPos);
+          this.player.setRodBend(0.65, Math.sin(this.elapsed * 26) * 0.18, 0.5);
+          this.updateFishingLine(this.bobberPos, 0.12, 0.65);
+        }
 
         if (this.biteTimer <= 0) {
-          this.callbacks.onToast('Missed the strike — wait for another bite!', false);
-          this.nibbleCount = 0;
-          this.bobberDip = 0;
-          this.state = 'WAITING';
-          this.waitTimer = 1.8 + Math.random() * 1.5;
+          if (this.fromRetrieveStrike) {
+            this.callbacks.onToast('Missed the strike — cast again!', false);
+            this.resetToIdle();
+          } else {
+            this.callbacks.onToast('Missed the strike — wait for another bite!', false);
+            this.nibbleCount = 0;
+            this.bobberDip = 0;
+            this.state = 'WAITING';
+            this.waitTimer = 1.8 + Math.random() * 1.5;
+          }
         }
         break;
       }

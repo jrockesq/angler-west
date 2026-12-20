@@ -87,6 +87,12 @@ function boot(): void {
       soundFx.muted = !soundFx.muted;
       return soundFx.muted;
     },
+    onToggleCamMode: () => {
+      const mode = fishing.toggleCamMode();
+      shopHud.showToast(
+        mode === 'SEGA_LURE' ? 'Sega Underwater Lure Cam enabled' : 'Surface Bobber Cam enabled'
+      );
+    },
   });
 
   const fishing = new FishingLoop(scene, world, player, soundFx, {
@@ -140,10 +146,13 @@ function boot(): void {
         shopHud.setPrompt('Casting line...');
         return;
       case 'WAITING':
-        shopHud.setPrompt('Watch the bobber & rod tip... ([Space] Reel Back)');
+        shopHud.setPrompt('Watch the bobber & rod tip... ([Space] Reel Back • [V] Switch Cam)');
+        return;
+      case 'RETRIEVING':
+        shopHud.setPrompt('Hold [Space]/Click to Reel • Release to Float • [W] Twitch • [V] Switch Cam');
         return;
       case 'BITE':
-        shopHud.setPrompt('STRIKE! Press [Space] / Click NOW!');
+        shopHud.setPrompt('HOOK SET! Press [Space] / Click NOW!');
         return;
       case 'FIGHTING':
         shopHud.setPrompt('Hold [Space] to Reel • [A]/[D] Steer against runs');
@@ -171,6 +180,14 @@ function boot(): void {
     if (e.code === 'Space') {
       e.preventDefault();
       fishing.onActionDown();
+    } else if (e.code === 'KeyV') {
+      const mode = fishing.toggleCamMode();
+      shopHud.showToast(
+        mode === 'SEGA_LURE' ? 'Sega Underwater Lure Cam enabled' : 'Surface Bobber Cam enabled'
+      );
+    } else if (e.code === 'KeyW' && fishing.state === 'RETRIEVING') {
+      soundFx.unlock();
+      fishing.onTwitch();
     } else if (e.code === 'KeyF' && fishing.state === 'IDLE') {
       if (player.toggleKayak()) {
         soundFx.unlock();
@@ -219,8 +236,14 @@ function boot(): void {
     lastTime = now;
 
     world.update(dt);
-    player.update(dt, fishing.isMovementLocked() || trophyCard.isOpen, fishing.getFocusPoint());
+    player.update(
+      dt,
+      fishing.isMovementLocked() || trophyCard.isOpen,
+      fishing.getFocusPoint(),
+      fishing.getUnderwaterCamera()
+    );
     fishing.update(dt);
+    world.setUnderwaterAtmosphere(fishing.isUnderwaterCamActive(), camera.position, dt);
 
     // Update live depth pill when paddling the kayak
     if (player.mode === 'KAYAK') {

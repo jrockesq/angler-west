@@ -247,7 +247,12 @@ export class PlayerController {
     return s;
   }
 
-  public update(dt: number, movementLocked: boolean, focusPoint: THREE.Vector3 | null): void {
+  public update(
+    dt: number,
+    movementLocked: boolean,
+    focusPoint: THREE.Vector3 | null,
+    externalCam: { pos: THREE.Vector3; lookAt: THREE.Vector3 } | null = null
+  ): void {
     this.elapsed += dt;
 
     // Gentle camera orbit with Q / E
@@ -261,7 +266,7 @@ export class PlayerController {
     }
 
     updateRodFlex(this.anglerRig, this.rodBend, this.rodLateral, this.rodShake, this.elapsed);
-    this.updateCamera(dt, focusPoint);
+    this.updateCamera(dt, focusPoint, externalCam);
   }
 
   private updateWalk(dt: number, movementLocked: boolean): void {
@@ -504,7 +509,19 @@ export class PlayerController {
     return hCenter;
   }
 
-  private updateCamera(dt: number, focusPoint: THREE.Vector3 | null): void {
+  private updateCamera(
+    dt: number,
+    focusPoint: THREE.Vector3 | null,
+    externalCam: { pos: THREE.Vector3; lookAt: THREE.Vector3 } | null = null
+  ): void {
+    if (externalCam) {
+      this.currentCamPos.lerp(externalCam.pos, Math.min(1, dt * 5.8));
+      this.currentLookAt.lerp(externalCam.lookAt, Math.min(1, dt * 7.2));
+      this.camera.position.copy(this.currentCamPos);
+      this.camera.lookAt(this.currentLookAt);
+      return;
+    }
+
     if (this.mode === 'KAYAK' && !this.isRightDragging && !this.keys.has('KeyQ') && !this.keys.has('KeyE')) {
       if (this.speed > 1.0 && !focusPoint) {
         this.camYaw = lerpAngle(this.camYaw, this.kayakYaw, Math.min(1, dt * 2.2));

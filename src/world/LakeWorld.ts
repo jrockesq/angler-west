@@ -7,6 +7,7 @@ import {
 
 const MAX_RINGS = 48;
 const MAX_DROPLETS = 160;
+const MAX_SILT = 110;
 
 const DOCK_PILINGS: ReadonlyArray<readonly [number, number]> = [
   [-1.95, 14.5], [1.95, 14.5],
@@ -90,10 +91,21 @@ export class LakeWorld {
   public readonly dockMaxZ = 34.0;
   public readonly dockDeckY = 0.85;
 
+  private scene!: THREE.Scene;
   private waterMaterial!: THREE.ShaderMaterial;
   private elapsed = 0;
   private shadowTex!: THREE.CanvasTexture;
   private ringTex!: THREE.CanvasTexture;
+
+  private underwaterBlend = 0;
+  private readonly underwaterFogColor = new THREE.Color(0x123338);
+  private readonly underwaterFogDensity = 0.068;
+  private readonly workFogColor = new THREE.Color();
+  private siltPoints!: THREE.Points;
+  private siltMat!: THREE.ShaderMaterial;
+  private siltPosAttr!: THREE.BufferAttribute;
+  private siltOffsets!: Float32Array;
+  private siltSeeds!: Float32Array;
 
   private ringPool: RingSlot[] = [];
   private ringCursor = 0;
@@ -118,6 +130,7 @@ export class LakeWorld {
   private readonly fogDensity = 0.0044;
 
   constructor(scene: THREE.Scene) {
+    this.scene = scene;
     scene.background = this.fogColor.clone();
     scene.fog = new THREE.FogExp2(this.fogColor.getHex(), this.fogDensity);
 
@@ -131,6 +144,7 @@ export class LakeWorld {
     this.buildMountains();
     this.buildReedsAndLilyPads();
     this.buildWaterFxPools();
+    this.buildUnderwaterSilt();
     void this.loadInstancedScenery();
 
     scene.add(this.group);
@@ -382,6 +396,7 @@ export class LakeWorld {
     this.waterMaterial = new THREE.ShaderMaterial({
       transparent: false,
       depthWrite: true,
+      side: THREE.DoubleSide,
       uniforms: {
         uTime: { value: 0 },
         uSunDir: { value: this.sunDir.clone() },
@@ -476,6 +491,18 @@ export class LakeWorld {
             1.0,
             (layerA.z + layerB.z) * rippleStrength
           ));
+
+          // Underwater backlit surface canopy when viewing up from the lure cam
+          if (!gl_FrontFacing) {
+            vec3 Vup = normalize(cameraPosition - vWorldPos);
+            float sunGlow = pow(max(dot(Vup, -uSunDir), 0.0), 6.0) * 0.65;
+            float canopyWave = 0.5 + 0.5 * sin(wp.x * 0.55 + uTime * 1.1) * cos(wp.y * 0.55 - uTime * 0.9);
+            vec3 uCol = mix(vec3(0.08, 0.24, 0.27), vec3(0.42, 0.68, 0.68), rippleCrest * 0.5 + canopyWave * 0.22 + sunGlow);
+            float uFog = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
+            uCol = mix(uCol, uFogColor, clamp(uFog, 0.0, 1.0));
+            gl_FragColor = vec4(uCol, 1.0);
+            return;
+          }
 
           // Rich depth-based bathymetry palette (olive-teal -> teal -> slate -> deep navy)
           vec3 col = mix(uShallowColor, uMidColor, smoothstep(4.0, 19.0, vDepth));
@@ -1064,6 +1091,104 @@ export class LakeWorld {
     this.dropletPoints = new THREE.Points(pGeo, pMat);
     this.dropletPoints.frustumCulled = false;
     this.group.add(this.dropletPoints);
+  }
+
+  private buildUnderwaterSilt(): void {
+    const positions = new Float32Array(MAX_SILT * 3);
+    this.siltOffsets = new Float32Array(MAX_SILT * 3);
+    this.siltSeeds = new Float32Array(MAX_SILT * 2);
+
+    for (let i = 0; i < MAX_SILT; i++) {
+      this.siltOffsets[i * 3] = (Math.random() * 2 - 1) * 14;
+      this.siltOffsets[i * 3 + 1] = (Math.random() * 2 - 1) * 6;
+      this.siltOffsets[i * 3 + 2] = (Math.random() * 2 - 1) * 14;
+      this.siltSeeds[i * 2] = Math.random() * Math.PI * 2;
+      this.siltSeeds[i * 2 + 1] = 2.5 + Math.random() * 4.5; // size
+      positions[i * 3 + 1] = -20;
+    }
+
+    const geo = new THREE.BufferGeometry();
+    this.siltPosAttr = new THREE.BufferAttribute(positions, 3);
+    geo.setAttribute('position', this.siltPosAttr);
+    geo.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(MAX_SILT).map((_, i) => this.siltSeeds[i * 2 + 1]), 1));
+
+    this.siltMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: {
+        uOpacity: { value: 0 },
+      },
+      vertexShader: /* glsl */ `
+        attribute float aSize;
+        varying float vDist;
+        void main() {
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          vDist = -mvPos.z;
+          gl_PointSize = aSize * (22.0 / max(1.0, vDist));
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uOpacity;
+        varying float vDist;
+        void main() {
+          if (uOpacity <= 0.01) discard;
+          float d = length(gl_PointCoord - vec2(0.5));
+          if (d > 0.5) discard;
+          float fade = smoothstep(22.0, 4.0, vDist);
+          gl_FragColor = vec4(0.68, 0.88, 0.86, smoothstep(0.5, 0.1, d) * uOpacity * fade * 0.52);
+        }
+      `,
+    });
+
+    this.siltPoints = new THREE.Points(geo, this.siltMat);
+    this.siltPoints.frustumCulled = false;
+    this.siltPoints.visible = false;
+    this.group.add(this.siltPoints);
+  }
+
+  /** Smoothly transitions scene fog, sky background, and drifting silt/bubbles for underwater retrieve cam. */
+  public setUnderwaterAtmosphere(active: boolean, anchor: THREE.Vector3, dt: number): void {
+    const target = active ? 1 : 0;
+    this.underwaterBlend += (target - this.underwaterBlend) * Math.min(1, dt * 4.5);
+    if (Math.abs(this.underwaterBlend - target) < 0.002) {
+      this.underwaterBlend = target;
+    }
+
+    const b = this.underwaterBlend;
+    this.workFogColor.copy(this.fogColor).lerp(this.underwaterFogColor, b);
+    const density = THREE.MathUtils.lerp(this.fogDensity, this.underwaterFogDensity, b);
+
+    if (this.scene.background instanceof THREE.Color) {
+      this.scene.background.copy(this.workFogColor);
+    }
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.copy(this.workFogColor);
+      this.scene.fog.density = density;
+    }
+    this.waterMaterial.uniforms.uFogColor.value.copy(this.workFogColor);
+    this.waterMaterial.uniforms.uFogDensity.value = density;
+
+    const showSilt = b > 0.02;
+    this.siltPoints.visible = showSilt;
+    this.siltMat.uniforms.uOpacity.value = b;
+
+    if (showSilt) {
+      for (let i = 0; i < MAX_SILT; i++) {
+        const phase = this.siltSeeds[i * 2];
+        const ox = this.siltOffsets[i * 3];
+        let oy = this.siltOffsets[i * 3 + 1] + dt * (0.28 + (i % 3) * 0.14);
+        const oz = this.siltOffsets[i * 3 + 2];
+        if (oy > 6) oy = -6;
+        this.siltOffsets[i * 3 + 1] = oy;
+
+        const wx = anchor.x + ox + Math.sin(this.elapsed * 0.6 + phase) * 0.35;
+        const wy = Math.min(-0.22, anchor.y + oy);
+        const wz = anchor.z + oz + Math.cos(this.elapsed * 0.55 + phase) * 0.35;
+        this.siltPosAttr.setXYZ(i, wx, wy, wz);
+      }
+      this.siltPosAttr.needsUpdate = true;
+    }
   }
 
   /* ==========================================================================

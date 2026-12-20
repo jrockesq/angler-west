@@ -12,6 +12,7 @@ export interface ShopHudCallbacks {
   onBuyOrEquipBait: (baitId: BaitId) => void;
   onSellLivewell: () => void;
   onToggleMute: () => boolean;
+  onToggleCamMode: () => void;
 }
 
 export class ShopHud {
@@ -20,10 +21,14 @@ export class ShopHud {
   private readonly depthPill: HTMLSpanElement;
   private readonly livewellSellBtn: HTMLButtonElement;
   private readonly shopToggleBtn: HTMLButtonElement;
+  private readonly camToggleBtn: HTMLButtonElement;
   private readonly muteBtn: HTMLButtonElement;
   private readonly shopPanel: HTMLDivElement;
   private readonly gearList: HTMLDivElement;
   private readonly baitList: HTMLDivElement;
+
+  private readonly chaseCallout: HTMLDivElement;
+  private readonly hookSetFlash: HTMLDivElement;
 
   private readonly fightHud: HTMLDivElement;
   private readonly fightSpeciesEl: HTMLDivElement;
@@ -57,6 +62,7 @@ export class ShopHud {
         <span class="hud-pill hud-gear" data-field="vessel">On Foot</span>
         <button type="button" class="aw-btn aw-btn-emerald" data-action="sell-livewell" style="display:none;padding:4px 9px;">Sell Livewell</button>
         <button type="button" class="aw-btn aw-btn-gold" data-action="shop-toggle" style="padding:4px 10px;">Bait Shop</button>
+        <button type="button" class="aw-btn cam-pill" data-action="cam-toggle" style="padding:4px 9px;" title="Toggle Retrieve Camera [V]">Sega Lure Cam [V]</button>
         <button type="button" class="aw-btn" data-action="mute" style="padding:4px 8px;" title="Toggle Audio">🔊</button>
       </div>
       <div class="shop-panel">
@@ -76,6 +82,7 @@ export class ShopHud {
     this.vesselEl = topLeft.querySelector('[data-field="vessel"]')!;
     this.livewellSellBtn = topLeft.querySelector('[data-action="sell-livewell"]')!;
     this.shopToggleBtn = topLeft.querySelector('[data-action="shop-toggle"]')!;
+    this.camToggleBtn = topLeft.querySelector('[data-action="cam-toggle"]')!;
     this.muteBtn = topLeft.querySelector('[data-action="mute"]')!;
     this.shopPanel = topLeft.querySelector('.shop-panel')!;
     this.gearList = topLeft.querySelector('[data-field="gear-list"]')!;
@@ -96,6 +103,18 @@ export class ShopHud {
       const muted = this.callbacks.onToggleMute();
       this.muteBtn.textContent = muted ? '🔇' : '🔊';
     });
+    this.camToggleBtn.addEventListener('click', () => {
+      this.callbacks.onToggleCamMode();
+    });
+
+    // Arcade underwater chase badge & big HOOK SET! flash
+    this.chaseCallout = document.createElement('div');
+    this.chaseCallout.className = 'chase-callout';
+    this.chaseCallout.textContent = 'FISH FOLLOWING!';
+
+    this.hookSetFlash = document.createElement('div');
+    this.hookSetFlash.className = 'hookset-flash';
+    this.hookSetFlash.textContent = 'HOOK SET! [SPACE]';
 
     // Top-right lightweight depth readout (visible on kayak)
     const topRight = document.createElement('div');
@@ -162,6 +181,8 @@ export class ShopHud {
 
     container.appendChild(topLeft);
     container.appendChild(topRight);
+    container.appendChild(this.chaseCallout);
+    container.appendChild(this.hookSetFlash);
     container.appendChild(this.fightHud);
     container.appendChild(bottom);
   }
@@ -259,6 +280,29 @@ export class ShopHud {
   }
 
   public updateFishingHud(snap: FishingHudSnapshot, gear: GearConfig): void {
+    // Retrieve camera mode pill label
+    this.camToggleBtn.textContent =
+      snap.camMode === 'SEGA_LURE' ? 'Sega Lure Cam [V]' : 'Surface Cam [V]';
+    this.camToggleBtn.classList.toggle('active', snap.camMode === 'SEGA_LURE');
+
+    // Underwater chase callout
+    const showChase =
+      snap.state === 'RETRIEVING' &&
+      (snap.chaseStatus === 'CURIOUS' || snap.chaseStatus === 'FOLLOW' || snap.chaseStatus === 'STRIKE');
+    this.chaseCallout.classList.toggle('visible', showChase);
+    if (showChase) {
+      this.chaseCallout.textContent =
+        snap.chaseStatus === 'STRIKE'
+          ? 'STRIKING!'
+          : snap.chaseStatus === 'FOLLOW'
+            ? 'FISH FOLLOWING — [W] TWITCH!'
+            : 'SHADOW IN THE HAZE...';
+      this.chaseCallout.classList.toggle('follow', snap.chaseStatus === 'FOLLOW' || snap.chaseStatus === 'STRIKE');
+    }
+
+    // Punchy arcade HOOK SET! flash on strike
+    this.hookSetFlash.classList.toggle('visible', snap.state === 'BITE');
+
     // Cast charge bar
     const charging = snap.state === 'CHARGING';
     this.chargeWrap.classList.toggle('visible', charging);
