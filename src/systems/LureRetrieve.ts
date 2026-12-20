@@ -61,6 +61,9 @@ const SPECIES_LENGTH: Record<FishSpeciesId, number> = {
   largemouth_bass: 1.65,
   lake_trout: 2.05,
   white_sturgeon: 3.0,
+  golden_carp: 1.85,
+  yellow_perch: 1.15,
+  smallmouth_bass: 1.55,
 };
 
 const HERO_MODEL_URLS: Partial<Record<FishSpeciesId, string>> = {
@@ -68,6 +71,9 @@ const HERO_MODEL_URLS: Partial<Record<FishSpeciesId, string>> = {
   lake_trout: 'assets/models/fish/lake_trout.glb',
   largemouth_bass: 'assets/models/fish/largemouth_bass.glb',
   white_sturgeon: 'assets/models/fish/white_sturgeon.glb',
+  golden_carp: 'assets/models/fish/golden_carp.glb',
+  yellow_perch: 'assets/models/fish/yellow_perch.glb',
+  smallmouth_bass: 'assets/models/fish/smallmouth_bass.glb',
 };
 
 const HERO_MODEL_ROT_OFFSET: Partial<Record<FishSpeciesId, { x?: number; y?: number; z?: number }>> = {
@@ -81,7 +87,17 @@ const SPECIES_FALLBACK_TINT: Record<FishSpeciesId, number> = {
   largemouth_bass: 0x4f7854,
   lake_trout: 0x5c7574,
   white_sturgeon: 0x688292,
+  golden_carp: 0xb88b3a,
+  yellow_perch: 0x9aa44c,
+  smallmouth_bass: 0x7c6e46,
 };
+
+const LURE_MODEL_URLS = {
+  jerkbait: 'assets/models/lures/jerkbait.glb',
+  spoon: 'assets/models/lures/spoon.glb',
+} as const;
+
+type LureStyle = keyof typeof LURE_MODEL_URLS;
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
@@ -110,8 +126,11 @@ export class LureRetrieve {
   private readonly heroModels = new Map<FishSpeciesId, HeroModelPart[]>();
   private readonly onStrike: (species: FishSpeciesConfig) => void;
 
-  // Crankbait lure
+  // Crankbait / Spoon lure
   private readonly lureGroup = new THREE.Group();
+  private readonly fallbackLureGroup = new THREE.Group();
+  private readonly lureModels = new Map<LureStyle, THREE.Group>();
+  private activeLureStyle: LureStyle = 'jerkbait';
   private readonly lurePos = new THREE.Vector3();
   private lureSpeed = 0;
   private lurePitch = 0;
@@ -148,6 +167,72 @@ export class LureRetrieve {
     for (const [speciesId, url] of Object.entries(HERO_MODEL_URLS) as Array<[FishSpeciesId, string]>) {
       void this.preloadHeroModel(speciesId, url, SPECIES_LENGTH[speciesId]);
     }
+    void this.preloadLureModel('jerkbait', LURE_MODEL_URLS.jerkbait, 0.58, false);
+    void this.preloadLureModel('spoon', LURE_MODEL_URLS.spoon, 0.44, true);
+  }
+
+  private async preloadLureModel(
+    style: LureStyle,
+    url: string,
+    targetLen: number,
+    rotateToZFromY: boolean
+  ): Promise<void> {
+    try {
+      const loader = new GLTFLoader();
+      const gltf = await loader.loadAsync(url);
+      const model = gltf.scene;
+      model.updateMatrixWorld(true);
+
+      const box = new THREE.Box3().setFromObject(model);
+      if (box.isEmpty()) return;
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+
+      const tint = new THREE.Color(0xc5dedd);
+      model.traverse((obj) => {
+        if (!(obj instanceof THREE.Mesh)) return;
+        const applyFog = (src: THREE.Material): THREE.Material => {
+          const m = src.clone();
+          if ('fog' in m) m.fog = true;
+          if ('color' in m && m.color instanceof THREE.Color) {
+            m.color.multiply(tint);
+          }
+          return m;
+        };
+        obj.material = Array.isArray(obj.material)
+          ? obj.material.map(applyFog)
+          : applyFog(obj.material);
+      });
+
+      const inner = new THREE.Group();
+      model.position.set(-center.x, -center.y, -center.z);
+      inner.add(model);
+
+      if (rotateToZFromY) {
+        // Raw spoon.glb hangs vertically along Y; rotate so longest axis runs along Z
+        inner.rotation.x = Math.PI / 2;
+      }
+
+      const longest = Math.max(0.01, size.x, size.y, size.z);
+      inner.scale.setScalar(targetLen / longest);
+
+      const holder = new THREE.Group();
+      holder.add(inner);
+      holder.visible = false;
+      this.lureGroup.add(holder);
+      this.lureModels.set(style, holder);
+      this.syncLureModelVisibility();
+    } catch {
+      // Keep procedural crankbait fallback if GLB fails to load
+    }
+  }
+
+  private syncLureModelVisibility(): void {
+    const activeModel = this.lureModels.get(this.activeLureStyle) ?? null;
+    for (const [style, grp] of this.lureModels.entries()) {
+      grp.visible = style === this.activeLureStyle;
+    }
+    this.fallbackLureGroup.visible = !activeModel;
   }
 
   /**
@@ -265,33 +350,33 @@ export class LureRetrieve {
     const lipMat = new THREE.MeshStandardMaterial({ color: 0xcbe8f0, transparent: true, opacity: 0.65, roughness: 0.15 });
     const eyeMat = new THREE.MeshStandardMaterial({ color: 0x11171c, roughness: 0.2 });
 
-    // Minnow-style crankbait torso aligned along +Z (facing forward toward angler on retrieve)
+    // Minnow-style fallback crankbait torso aligned along +Z (facing forward toward angler on retrieve)
     const bodyTop = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.15, 0.56), backMat);
     bodyTop.position.set(0, 0.04, 0);
-    this.lureGroup.add(bodyTop);
+    this.fallbackLureGroup.add(bodyTop);
 
     const bodyBelly = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.11, 0.52), bellyMat);
     bodyBelly.position.set(0, -0.05, 0.01);
-    this.lureGroup.add(bodyBelly);
+    this.fallbackLureGroup.add(bodyBelly);
 
     const nose = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.22, 4), throatMat);
     nose.rotation.x = Math.PI / 2;
     nose.rotation.z = Math.PI / 4;
     nose.position.set(0, 0, 0.34);
-    this.lureGroup.add(nose);
+    this.fallbackLureGroup.add(nose);
 
     // Diving bill / lip
     const lip = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.025, 0.26), lipMat);
     lip.position.set(0, -0.1, 0.42);
     lip.rotation.x = 0.62;
-    this.lureGroup.add(lip);
+    this.fallbackLureGroup.add(lip);
 
     // Eyes
     const eyeGeo = new THREE.SphereGeometry(0.032, 6, 5);
     for (const sx of [-1, 1]) {
       const eye = new THREE.Mesh(eyeGeo, eyeMat);
       eye.position.set(sx * 0.095, 0.04, 0.21);
-      this.lureGroup.add(eye);
+      this.fallbackLureGroup.add(eye);
     }
 
     // Small rear treble hook silhouette
@@ -301,8 +386,9 @@ export class LureRetrieve {
     );
     hook.position.set(0, -0.12, -0.18);
     hook.rotation.y = Math.PI / 2;
-    this.lureGroup.add(hook);
+    this.fallbackLureGroup.add(hook);
 
+    this.lureGroup.add(this.fallbackLureGroup);
     this.group.add(this.lureGroup);
   }
 
@@ -539,7 +625,10 @@ export class LureRetrieve {
     this.reelHoldTime = 0;
     this.wasReeling = false;
 
-    // Start crankbait just beneath the splashdown point
+    this.activeLureStyle = baitId === 'deep_jig' ? 'spoon' : 'jerkbait';
+    this.syncLureModelVisibility();
+
+    // Start lure just beneath the splashdown point
     this.lurePos.set(landingPos.x, -0.75, landingPos.z);
     this.retrieveDir.set(anglerPos.x - landingPos.x, 0, anglerPos.z - landingPos.z).normalize();
     this.lureGroup.position.copy(this.lurePos);
@@ -748,12 +837,20 @@ export class LureRetrieve {
       this.twitchTimer = Math.max(0, this.twitchTimer - dt);
     }
 
-    const targetSpeed = isReeling ? 3.7 : this.twitchTimer > 0 ? 4.8 : 0.2;
+    const isSpoon = this.activeLureStyle === 'spoon';
+    const targetSpeed = isReeling
+      ? isSpoon ? 3.2 : 3.7
+      : this.twitchTimer > 0
+      ? isSpoon ? 4.4 : 5.4
+      : 0.2;
     this.lureSpeed += (targetSpeed - this.lureSpeed) * Math.min(1, dt * 6.5);
 
     const bedY = this.world.getTerrainHeight(this.lurePos.x, this.lurePos.z);
-    const maxDiveY = Math.max(bedY + 0.72, -Math.min(Math.abs(bedY) * 0.72, 4.6));
-    const verticalVel = isReeling ? -1.4 : this.settleTimer > 0 ? -0.95 : 0.5;
+    const maxDiveCap = isSpoon ? 5.6 : 4.6;
+    const maxDiveY = Math.max(bedY + 0.72, -Math.min(Math.abs(bedY) * 0.76, maxDiveCap));
+    const verticalVel = isSpoon
+      ? isReeling ? -0.45 : -1.15 // Spoon sinks steadily & flutters on pause
+      : isReeling ? -1.4 : this.settleTimer > 0 ? -0.95 : 0.35; // Jerkbait suspends / rises gently
 
     if (!this.strikeFired) {
       this.lurePos.x += this.retrieveDir.x * this.lureSpeed * dt;
@@ -761,20 +858,39 @@ export class LureRetrieve {
       this.lurePos.y = clamp(this.lurePos.y + verticalVel * dt, Math.min(-0.45, maxDiveY), -0.42);
     }
 
-    // Distinct visual pitch: nose down when diving/sinking, nose up when pausing/floating
-    const targetPitch = isReeling ? 0.3 : this.settleTimer > 0 ? 0.22 : -0.14;
+    // Distinct visual pitch & wobble/flutter per lure type
+    const targetPitch = isSpoon
+      ? isReeling ? 0.14 : 0.42
+      : isReeling ? 0.32 : this.settleTimer > 0 ? 0.2 : -0.1;
     this.lurePitch += (targetPitch - this.lurePitch) * Math.min(1, dt * 6);
 
-    // Side-to-side diving crankbait wobble
-    this.wobblePhase += dt * (3.6 + this.lureSpeed * 4.4);
-    const wobbleAmp = clamp(this.lureSpeed / 4.2, 0.06, 1.0);
+    const wobbleRate = isSpoon
+      ? isReeling ? 3.2 + this.lureSpeed * 3.1 : 5.4
+      : 3.6 + this.lureSpeed * 4.4;
+    this.wobblePhase += dt * wobbleRate;
+    const wobbleAmp = isSpoon ? 1.0 : clamp(this.lureSpeed / 4.2, 0.06, 1.0);
     const lureYaw = Math.atan2(this.retrieveDir.x, this.retrieveDir.z);
+
     this.lureGroup.position.copy(this.lurePos);
-    this.lureGroup.rotation.set(
-      this.lurePitch + Math.sin(this.twitchTimer * 26) * 0.14,
-      lureYaw + Math.sin(this.wobblePhase) * 0.24 * wobbleAmp,
-      Math.cos(this.wobblePhase) * 0.3 * wobbleAmp + (this.twitchTimer > 0 ? 0.42 : 0)
-    );
+    if (isSpoon) {
+      // Fluttering side-to-side flash on sink/pause, steady wide wobble on retrieve
+      const flutterRoll = isReeling
+        ? Math.cos(this.wobblePhase) * 0.48
+        : Math.sin(this.wobblePhase * 1.15) * 0.85;
+      this.lureGroup.rotation.set(
+        this.lurePitch + Math.sin(this.twitchTimer * 22) * 0.16,
+        lureYaw + Math.sin(this.wobblePhase) * (isReeling ? 0.28 : 0.36) * wobbleAmp,
+        flutterRoll + (this.twitchTimer > 0 ? 0.55 : 0)
+      );
+    } else {
+      // Tight nose-down jerkbait wobble + snappy dart kick on twitch (W)
+      const dartKick = this.twitchTimer > 0 ? Math.sin(this.twitchTimer * 30) * 0.36 : 0;
+      this.lureGroup.rotation.set(
+        this.lurePitch + Math.sin(this.twitchTimer * 26) * 0.14,
+        lureYaw + Math.sin(this.wobblePhase) * 0.22 * wobbleAmp + dartKick,
+        Math.cos(this.wobblePhase) * 0.26 * wobbleAmp + (this.twitchTimer > 0 ? 0.48 : 0)
+      );
+    }
 
     // Update low-poly flexing Style 3 fish AI
     let bestStatus: ChaseStatus = 'NONE';
@@ -804,10 +920,18 @@ export class LureRetrieve {
             f.patrolTimer = 2.2 + Math.random() * 2.5;
           }
           // Smaller auto-curious radius so players draw fish in with wobble/twitch
-          const detectRange = this.twitchTimer > 0 ? 11.5 : isReeling ? 8.2 : 5.2;
-          if (!this.strikeFired && dist < detectRange) {
+          const twitchBonus =
+            this.twitchTimer > 0
+              ? f.species.id === 'smallmouth_bass' && this.activeLureStyle === 'jerkbait'
+                ? 13.5
+                : 11.5
+              : isReeling
+              ? 8.2
+              : 5.2;
+          if (!this.strikeFired && dist < twitchBonus) {
             f.state = 'CURIOUS';
-            f.hesitateTimer = 0.65 + Math.random() * 0.7;
+            const quickPerch = f.species.id === 'yellow_perch' && this.activeLureStyle === 'spoon';
+            f.hesitateTimer = quickPerch ? 0.28 + Math.random() * 0.28 : 0.65 + Math.random() * 0.7;
           }
           break;
         }

@@ -18,8 +18,9 @@ const DOCK_PILINGS: ReadonlyArray<readonly [number, number]> = [
 
 const REED_CLUSTERS: ReadonlyArray<readonly [number, number]> = [
   [-6.5, 18], [-10.5, 19.5], [-14.5, 16.5], [-19, 14], [-25, 11],
+  [-30, 8], [-37, 2], [-44, -4], [-49, -12],
   [7.8, 18.5], [12.5, 17.5], [17.5, 15.5], [23, 12.5], [28, 9],
-  [-34, 6], [34, 4], [-42, -6], [42, -8],
+  [34, 4], [40, -2], [45, -10],
 ];
 
 interface RingSlot {
@@ -57,10 +58,23 @@ interface DropletSlot {
 }
 
 interface ReedItem {
-  group: THREE.Group;
+  x: number;
+  y: number;
+  z: number;
+  scaleH: number;
   phase: number;
   baseZRot: number;
   baseXRot: number;
+  headIdx: number; // -1 if stalk has no cattail head
+}
+
+interface LilyPadItem {
+  x: number;
+  z: number;
+  baseY: number;
+  scale: number;
+  rotY: number;
+  phase: number;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -119,7 +133,11 @@ export class LakeWorld {
   private dropletPoints!: THREE.Points;
 
   private reeds: ReedItem[] = [];
-  private lilyPads: Array<{ mesh: THREE.Mesh; phase: number; baseY: number }> = [];
+  private lilyPads: LilyPadItem[] = [];
+  private reedStalksInst: THREE.InstancedMesh | null = null;
+  private reedHeadsInst: THREE.InstancedMesh | null = null;
+  private lilyPadsInst: THREE.InstancedMesh | null = null;
+  private readonly instDummy = new THREE.Object3D();
 
   private nextAmbientRing = 1.0;
   private nextShadow = 2.2;
@@ -309,8 +327,9 @@ export class LakeWorld {
     const c = new THREE.Color();
 
     const cDeepBed = new THREE.Color(0x1f2d2c);
-    const cSand = new THREE.Color(0xb8a378);
-    const cGrass = new THREE.Color(0x557b47);
+    const cWetGravel = new THREE.Color(0x7c715c);
+    const cSand = new THREE.Color(0xb9a47a);
+    const cGrass = new THREE.Color(0x567c46);
     const cForest = new THREE.Color(0x3a5d3b);
     const cRock = new THREE.Color(0x6e7372);
 
@@ -320,14 +339,20 @@ export class LakeWorld {
       const h = this.getTerrainHeight(x, z);
       pos.setY(i, h);
 
-      if (h < -0.5) {
-        c.copy(cDeepBed).lerp(cSand, clamp((h + 6) / 5.5, 0, 1));
-      } else if (h < 1.3) {
-        c.copy(cSand).lerp(cGrass, clamp(h / 1.3, 0, 1));
-      } else if (h < 8.5) {
-        c.copy(cGrass).lerp(cForest, clamp((h - 1.3) / 7.2, 0, 1));
+      if (h < -0.45) {
+        c.copy(cDeepBed).lerp(cWetGravel, clamp((h + 5.5) / 5.05, 0, 1));
+      } else if (h < 0.35) {
+        // Damp shoreline gravel/wet sand band meeting the water edge
+        c.copy(cWetGravel).lerp(cSand, clamp((h + 0.45) / 0.8, 0, 1));
+      } else if (h < 1.15) {
+        c.copy(cSand).lerp(cGrass, clamp((h - 0.35) / 0.8, 0, 1));
+      } else if (h < 3.2) {
+        // Gentle meadow grass bank behind the shoreline
+        c.copy(cGrass).lerp(cForest, clamp((h - 1.15) / 2.05, 0, 0.35));
+      } else if (h < 9.0) {
+        c.copy(cGrass).lerp(cForest, clamp(0.35 + (h - 3.2) / 5.8 * 0.65, 0, 1));
       } else {
-        c.copy(cForest).lerp(cRock, clamp((h - 8.5) / 14.0, 0, 1));
+        c.copy(cForest).lerp(cRock, clamp((h - 9.0) / 13.5, 0, 1));
       }
 
       // Subtle low-poly variation
@@ -794,21 +819,33 @@ export class LakeWorld {
         category: 'rock',
         height: 3.8,
         castShadow: true,
-        transforms: generatePlacements(8, 61, 0.35, 9.5, 0.85, 1.45, 0.25, 88, 84, -14),
+        transforms: [
+          ...generatePlacements(8, 61, 0.35, 9.5, 0.85, 1.45, 0.25, 88, 84, -14),
+          // Half-submerged rocky point outcrops breaking the waterline
+          ...generatePlacements(6, 97, -1.25, 0.25, 0.9, 1.35, 0.05, 80, 74, -18),
+        ],
       },
       {
         file: 'stone_largeD.glb',
         category: 'rock',
         height: 1.7,
         castShadow: false,
-        transforms: generatePlacements(20, 67, -0.85, 1.8, 0.85, 1.35, 0.12, 82, 76, -18),
+        transforms: [
+          ...generatePlacements(18, 67, -0.45, 1.8, 0.85, 1.35, 0.12, 82, 76, -18),
+          // Half-submerged shoreline boulders
+          ...generatePlacements(14, 89, -1.25, 0.25, 0.95, 1.45, 0.05, 82, 76, -18),
+        ],
       },
       {
         file: 'stone_largeF.glb',
         category: 'rock',
         height: 1.9,
         castShadow: false,
-        transforms: generatePlacements(20, 73, -0.85, 1.8, 0.85, 1.35, 0.12, 82, 76, -18),
+        transforms: [
+          ...generatePlacements(18, 73, -0.45, 1.8, 0.85, 1.35, 0.12, 82, 76, -18),
+          // Half-submerged shoreline boulders
+          ...generatePlacements(14, 93, -1.25, 0.25, 0.95, 1.45, 0.05, 82, 76, -18),
+        ],
       },
       {
         file: 'stone_smallD.glb',
@@ -916,37 +953,40 @@ export class LakeWorld {
     const headMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.95 });
     const padMat = new THREE.MeshStandardMaterial({ color: 0x467e46, roughness: 0.78, flatShading: true });
 
+    // Pivot stalk & head geometry around base (y=0) so swaying pivots cleanly from the lakebed
     const stalkGeo = new THREE.CylinderGeometry(0.04, 0.055, 2.2, 5);
+    stalkGeo.translate(0, 1.1, 0);
     const headGeo = new THREE.CylinderGeometry(0.09, 0.09, 0.42, 6);
+    headGeo.translate(0, 1.9, 0);
     const padGeo = new THREE.CylinderGeometry(0.65, 0.65, 0.06, 9, 1, false, 0.22, Math.PI * 2 - 0.44);
 
+    let headCount = 0;
     for (let c = 0; c < REED_CLUSTERS.length; c++) {
       const [cx, cz] = REED_CLUSTERS[c];
-      for (let i = 0; i < 6; i++) {
-        const ox = Math.cos(i * 1.1 + c) * (0.9 + (i % 3) * 0.5);
-        const oz = Math.sin(i * 1.3 + c) * (0.8 + (i % 2) * 0.5);
+      for (let i = 0; i < 7; i++) {
+        const ox = Math.cos(i * 1.1 + c) * (0.9 + (i % 3) * 0.55);
+        const oz = Math.sin(i * 1.3 + c) * (0.8 + (i % 2) * 0.55);
         const rx = cx + ox;
         const rz = cz + oz;
-        if (this.getWaterDepthFt(rx, rz) > 13 || this.getWaterDepthFt(rx, rz) < 1.5) continue;
+        const depth = this.getWaterDepthFt(rx, rz);
+        if (depth > 13 || depth < 1.2) continue;
 
-        const g = new THREE.Group();
-        const stalk = new THREE.Mesh(stalkGeo, stalkMat);
         const scaleH = 0.85 + ((i + c) % 4) * 0.18;
-        stalk.scale.y = scaleH;
-        stalk.position.y = scaleH * 0.85;
-        g.add(stalk);
-
-        if (i % 2 === 0) {
-          const head = new THREE.Mesh(headGeo, headMat);
-          head.position.y = scaleH * 1.6;
-          g.add(head);
-        }
-
         const baseZRot = ((i % 3) - 1) * 0.08;
         const baseXRot = (((i + c) % 3) - 1) * 0.06;
-        g.position.set(rx, -0.35, rz);
-        this.group.add(g);
-        this.reeds.push({ group: g, phase: c * 0.8 + i * 0.5, baseZRot, baseXRot });
+        const hasHead = i % 2 === 0;
+        const headIdx = hasHead ? headCount++ : -1;
+
+        this.reeds.push({
+          x: rx,
+          y: -0.35,
+          z: rz,
+          scaleH,
+          phase: c * 0.8 + i * 0.5,
+          baseZRot,
+          baseXRot,
+          headIdx,
+        });
       }
 
       // Floating lily pads next to reed clusters
@@ -955,13 +995,70 @@ export class LakeWorld {
         const pz = cz - 1.5 + Math.sin(p * 2.1 + c) * 1.6;
         if (this.getWaterDepthFt(px, pz) < 2) continue;
 
-        const pad = new THREE.Mesh(padGeo, padMat);
-        pad.position.set(px, 0.04, pz);
-        pad.scale.setScalar(0.75 + (p % 2) * 0.35);
-        pad.rotation.y = p * 1.7 + c;
-        this.group.add(pad);
-        this.lilyPads.push({ mesh: pad, phase: p * 1.4 + c, baseY: 0.04 });
+        this.lilyPads.push({
+          x: px,
+          z: pz,
+          baseY: 0.04,
+          scale: 0.75 + (p % 2) * 0.35,
+          rotY: p * 1.7 + c,
+          phase: p * 1.4 + c,
+        });
       }
+    }
+
+    if (this.reeds.length > 0) {
+      this.reedStalksInst = new THREE.InstancedMesh(stalkGeo, stalkMat, this.reeds.length);
+      this.reedStalksInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      this.group.add(this.reedStalksInst);
+
+      if (headCount > 0) {
+        this.reedHeadsInst = new THREE.InstancedMesh(headGeo, headMat, headCount);
+        this.reedHeadsInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        this.group.add(this.reedHeadsInst);
+      }
+    }
+
+    if (this.lilyPads.length > 0) {
+      this.lilyPadsInst = new THREE.InstancedMesh(padGeo, padMat, this.lilyPads.length);
+      this.lilyPadsInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      this.group.add(this.lilyPadsInst);
+    }
+
+    this.updateReedAndPadInstances();
+  }
+
+  private updateReedAndPadInstances(): void {
+    const dummy = this.instDummy;
+    if (this.reedStalksInst) {
+      for (let i = 0; i < this.reeds.length; i++) {
+        const r = this.reeds[i];
+        const rotZ = r.baseZRot + Math.sin(this.elapsed * 1.4 + r.phase) * 0.09;
+        const rotX = r.baseXRot + Math.cos(this.elapsed * 1.1 + r.phase) * 0.05;
+        dummy.position.set(r.x, r.y, r.z);
+        dummy.rotation.set(rotX, 0, rotZ);
+        dummy.scale.set(1, r.scaleH, 1);
+        dummy.updateMatrix();
+        this.reedStalksInst.setMatrixAt(i, dummy.matrix);
+        if (this.reedHeadsInst && r.headIdx >= 0) {
+          this.reedHeadsInst.setMatrixAt(r.headIdx, dummy.matrix);
+        }
+      }
+      this.reedStalksInst.instanceMatrix.needsUpdate = true;
+      if (this.reedHeadsInst) {
+        this.reedHeadsInst.instanceMatrix.needsUpdate = true;
+      }
+    }
+
+    if (this.lilyPadsInst) {
+      for (let i = 0; i < this.lilyPads.length; i++) {
+        const pad = this.lilyPads[i];
+        dummy.position.set(pad.x, pad.baseY + Math.sin(this.elapsed * 1.6 + pad.phase) * 0.035, pad.z);
+        dummy.rotation.set(0, pad.rotY, 0);
+        dummy.scale.setScalar(pad.scale);
+        dummy.updateMatrix();
+        this.lilyPadsInst.setMatrixAt(i, dummy.matrix);
+      }
+      this.lilyPadsInst.instanceMatrix.needsUpdate = true;
     }
   }
 
@@ -1288,14 +1385,8 @@ export class LakeWorld {
     this.elapsed += dt;
     this.waterMaterial.uniforms.uTime.value = this.elapsed;
 
-    // Gentle wind sway on reeds
-    for (const r of this.reeds) {
-      r.group.rotation.z = r.baseZRot + Math.sin(this.elapsed * 1.4 + r.phase) * 0.09;
-      r.group.rotation.x = r.baseXRot + Math.cos(this.elapsed * 1.1 + r.phase) * 0.05;
-    }
-    for (const pad of this.lilyPads) {
-      pad.mesh.position.y = pad.baseY + Math.sin(this.elapsed * 1.6 + pad.phase) * 0.035;
-    }
+    // Gentle wind sway on instanced reeds & bobbing lily pads (3 draw calls total)
+    this.updateReedAndPadInstances();
 
     // Periodic ambient fish rise rings across the lake
     this.nextAmbientRing -= dt;

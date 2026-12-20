@@ -16,6 +16,7 @@ export class TrophyCard {
   private onKeep: (() => void) | null = null;
   private onSell: (() => void) | null = null;
   private _isOpen = false;
+  private activeFallbackSvg: string | null = null;
 
   constructor(container: HTMLElement) {
     this.backdrop = document.createElement('div');
@@ -58,6 +59,11 @@ export class TrophyCard {
     `;
 
     this.portraitImg = this.backdrop.querySelector('.trophy-portrait')!;
+    this.portraitImg.addEventListener('error', () => {
+      if (this.activeFallbackSvg && this.portraitImg.src !== this.activeFallbackSvg) {
+        this.portraitImg.src = this.activeFallbackSvg;
+      }
+    });
     this.recordBadge = this.backdrop.querySelector('.trophy-record')!;
     this.speciesEl = this.backdrop.querySelector('.trophy-species')!;
     this.metaEl = this.backdrop.querySelector('.trophy-meta')!;
@@ -89,11 +95,40 @@ export class TrophyCard {
     return this._isOpen;
   }
 
+  private buildFallbackPortrait(name: string, accent: string): string {
+    const safeName = name.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const safeAccent = accent.replace(/[^#a-zA-Z0-9]/g, '') || '#6fbf59';
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 180">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#1b3a44"/>
+          <stop offset="100%" stop-color="#0f232b"/>
+        </linearGradient>
+      </defs>
+      <rect width="360" height="180" rx="14" fill="url(#bg)"/>
+      <g transform="translate(180 86)">
+        <path d="M-92,0 L-126,-28 L-114,0 L-126,28 Z" fill="${safeAccent}" opacity="0.92"/>
+        <ellipse cx="0" cy="0" rx="92" ry="38" fill="${safeAccent}"/>
+        <path d="M-36,-32 Q-6,-56 26,-34 Z" fill="${safeAccent}" opacity="0.82"/>
+        <path d="M-12,34 Q6,50 22,34 Z" fill="${safeAccent}" opacity="0.72"/>
+        <ellipse cx="8" cy="14" rx="58" ry="16" fill="#ffffff" opacity="0.18"/>
+        <circle cx="58" cy="-10" r="6" fill="#102028"/>
+        <circle cx="60" cy="-12" r="2" fill="#ffffff"/>
+      </g>
+      <text x="180" y="156" text-anchor="middle" font-family="system-ui,sans-serif" font-size="16" font-weight="700" fill="#e6f2f0">${safeName}</text>
+    </svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  }
+
   show(record: CaughtFishRecord, onKeep: () => void, onSell: () => void): void {
     this.onKeep = onKeep;
     this.onSell = onSell;
     this._isOpen = true;
 
+    this.activeFallbackSvg = this.buildFallbackPortrait(
+      record.species.name,
+      record.species.accentColor
+    );
     this.portraitImg.src = record.portraitSrc;
     this.portraitImg.alt = record.species.name;
     this.recordBadge.style.display = record.isNewRecord ? 'inline-flex' : 'none';

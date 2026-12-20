@@ -89,6 +89,7 @@ function boot(): void {
         shopHud.showToast(`Selected ${item.name}.`);
       }
       activeVessel = vesselId;
+      player.setVessel(vesselId);
       syncEconomy();
     },
   });

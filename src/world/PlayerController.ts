@@ -1,14 +1,92 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { VESSEL_MAP, type VesselId } from '../data/gearData';
+import {
+  buildProceduralBoat,
+  type ProceduralBoatRig,
+} from '../systems/ProceduralBoats';
 import type { LakeWorld } from './LakeWorld';
 import {
   buildAnglerModel,
-  buildKayakModel,
   updateRodFlex,
   type AnglerRig,
-  type KayakRig,
 } from './PlayerModels';
 
 export type PlayerMode = 'WALK' | 'KAYAK';
+
+export type CharacterModelId = 'boy';
+export const CHARACTER_MODELS: Record<CharacterModelId, string> = {
+  boy: 'assets/models/characters/boy_hoodie.glb',
+};
+
+const FISHING_ROD_MODEL_URL = 'assets/models/gear/fishing_rod.glb';
+const HARBOR_PATROL_MODEL_URL = 'assets/models/boats/rusty_harbor_patrol.glb';
+
+const VESSEL_SEAT_Y: Record<VesselId, number> = {
+  kayak: 0.12,
+  jon_boat: 0.28,
+  harbor_patrol: 0.65,
+};
+
+const VESSEL_SEAT_Z: Record<VesselId, number> = {
+  kayak: 0.08,
+  jon_boat: 0.18,
+  harbor_patrol: 0.9,
+};
+
+function createWakeRibbonTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 64;
+  c.height = 128;
+  const ctx = c.getContext('2d')!;
+  const vGrad = ctx.createLinearGradient(0, 0, 0, 128);
+  vGrad.addColorStop(0, 'rgba(240, 250, 255, 0.0)');
+  vGrad.addColorStop(0.14, 'rgba(245, 252, 255, 0.82)');
+  vGrad.addColorStop(0.55, 'rgba(220, 242, 248, 0.42)');
+  vGrad.addColorStop(1, 'rgba(205, 236, 244, 0.0)');
+  ctx.fillStyle = vGrad;
+  ctx.fillRect(0, 0, 64, 128);
+
+  ctx.globalCompositeOperation = 'destination-in';
+  const hGrad = ctx.createLinearGradient(0, 0, 64, 0);
+  hGrad.addColorStop(0, 'rgba(0,0,0,0)');
+  hGrad.addColorStop(0.38, 'rgba(0,0,0,1)');
+  hGrad.addColorStop(0.62, 'rgba(0,0,0,1)');
+  hGrad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = hGrad;
+  ctx.fillRect(0, 0, 64, 128);
+
+  return new THREE.CanvasTexture(c);
+}
+
+function attachBoatWakeRibbons(
+  root: THREE.Group,
+  sternZ: number,
+  spreadX: number
+): { wakeLeft: THREE.Mesh; wakeRight: THREE.Mesh; wakeMat: THREE.MeshBasicMaterial } {
+  const wakeMat = new THREE.MeshBasicMaterial({
+    map: createWakeRibbonTexture(),
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const wakeGeo = new THREE.PlaneGeometry(1.3, 6.2);
+  wakeGeo.rotateX(-Math.PI / 2);
+  wakeGeo.translate(0, 0, 3.1);
+
+  const wakeLeft = new THREE.Mesh(wakeGeo, wakeMat);
+  wakeLeft.position.set(-spreadX, 0.05, sternZ);
+  wakeLeft.rotation.y = -0.32;
+  root.add(wakeLeft);
+
+  const wakeRight = new THREE.Mesh(wakeGeo, wakeMat);
+  wakeRight.position.set(spreadX, 0.05, sternZ);
+  wakeRight.rotation.y = 0.32;
+  root.add(wakeRight);
+
+  return { wakeLeft, wakeRight, wakeMat };
+}
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
@@ -26,9 +104,9 @@ function lerpAngle(a: number, b: number, t: number): number {
 }
 
 /**
- * Over-the-shoulder articulated angler, sit-on-top orange kayak with bicycle-model
- * turning physics, dynamic flexing rod with casting back-swing/follow-through,
- * wave-synced bobbing, V-wake ribbons, and chase camera.
+ * Over-the-shoulder articulated angler (with async GLB swap behind CHARACTER_MODELS),
+ * swappable vessels (procedural kayak / jon_boat + GLB rusty_harbor_patrol),
+ * dynamic flexing rod with GLB mount, wave-synced bobbing, V-wake ribbons, and chase camera.
  *
  * Forward direction for yaw = 0 is -Z (straight down the dock toward the deep basin).
  */
@@ -36,10 +114,22 @@ export class PlayerController {
   public mode: PlayerMode = 'WALK';
 
   public readonly anglerGroup: THREE.Group;
-  public readonly kayakGroup: THREE.Group;
+  public kayakGroup: THREE.Group;
 
+  private readonly scene: THREE.Scene;
   private readonly anglerRig: AnglerRig;
-  private readonly kayakRig: KayakRig;
+  private activeVesselId: VesselId = 'kayak';
+  private maxBoatSpeed: number = VESSEL_MAP.kayak.maxSpeed;
+  private boatRig: ProceduralBoatRig;
+  private harborPatrolRig: ProceduralBoatRig | null = null;
+
+  // Optional loaded GLB angler & rod overlays (procedural rig serves as instant fallback)
+  private glbAnglerGroup: THREE.Group | null = null;
+  private glbRodGroup: THREE.Group | null = null;
+  private glbRodBaseQuat = new THREE.Quaternion();
+  private readonly glbRodFlexEuler = new THREE.Euler();
+  private readonly glbRodFlexQuat = new THREE.Quaternion();
+  private activeCharacterId: CharacterModelId = 'boy';
 
   public position = new THREE.Vector3(0, 0.85, 19.5);
   public yaw = 0; // 0 = facing -Z (north out over the lake)
@@ -55,7 +145,7 @@ export class PlayerController {
   private lastDragX = 0;
   private lastDragY = 0;
 
-  // Kayak bicycle-model physics state
+  // Vessel bicycle-model physics state
   private kayakPos = new THREE.Vector3();
   private kayakYaw = 0;
   private kayakSpeed = 0;
@@ -79,6 +169,7 @@ export class PlayerController {
   private readonly tmpVec = new THREE.Vector3();
 
   constructor(scene: THREE.Scene, camera: THREE.PerspectiveCamera, world: LakeWorld) {
+    this.scene = scene;
     this.camera = camera;
     this.world = world;
 
@@ -87,9 +178,9 @@ export class PlayerController {
     this.kayakYaw = 0;
 
     this.anglerRig = buildAnglerModel();
-    this.kayakRig = buildKayakModel();
+    this.boatRig = buildProceduralBoat('kayak');
     this.anglerGroup = this.anglerRig.root;
-    this.kayakGroup = this.kayakRig.root;
+    this.kayakGroup = this.boatRig.root;
 
     this.position.set(0, world.getWalkHeight(0, 19.5), 19.5);
     this.anglerGroup.position.copy(this.position);
@@ -99,6 +190,187 @@ export class PlayerController {
     scene.add(this.kayakGroup);
 
     this.bindInput();
+    void this.preloadCharacterModel(this.activeCharacterId);
+    void this.preloadFishingRodModel();
+    void this.preloadHarborPatrolModel();
+  }
+
+  private async preloadCharacterModel(id: CharacterModelId): Promise<void> {
+    try {
+      const loader = new GLTFLoader();
+      const gltf = await loader.loadAsync(CHARACTER_MODELS[id]);
+      const model = gltf.scene;
+      model.updateMatrixWorld(true);
+
+      const box = new THREE.Box3().setFromObject(model);
+      if (box.isEmpty()) return;
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const scale = 1.88 / Math.max(0.01, size.y);
+
+      const wrapper = new THREE.Group();
+      model.position.set(-center.x, -box.min.y, -center.z);
+      // Orient facing -Z (toward the lake)
+      model.rotation.y = Math.PI;
+      model.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.castShadow = true;
+          obj.receiveShadow = true;
+        }
+      });
+
+      const holder = new THREE.Group();
+      holder.add(model);
+      holder.scale.setScalar(scale);
+      wrapper.add(holder);
+
+      // Hide procedural body/limb meshes while keeping contactShadow and rodPivot active
+      this.anglerRig.leftHip.visible = false;
+      this.anglerRig.rightHip.visible = false;
+      for (const child of this.anglerRig.bodyGroup.children) {
+        if (child !== this.anglerRig.rodPivot) {
+          child.visible = false;
+        }
+      }
+
+      this.glbAnglerGroup = wrapper;
+      this.anglerGroup.add(wrapper);
+    } catch {
+      // Keep procedural angler rig as graceful fallback
+    }
+  }
+
+  private async preloadFishingRodModel(): Promise<void> {
+    try {
+      const loader = new GLTFLoader();
+      const gltf = await loader.loadAsync(FISHING_ROD_MODEL_URL);
+      const model = gltf.scene;
+      model.updateMatrixWorld(true);
+
+      const box = new THREE.Box3().setFromObject(model);
+      if (box.isEmpty()) return;
+      const size = box.getSize(new THREE.Vector3());
+
+      // Determine longest axis (raw fishing_rod.glb is longest along X)
+      const scale = 2.5 / Math.max(0.01, size.x, size.y, size.z);
+      const orient = new THREE.Group();
+      const center = box.getCenter(new THREE.Vector3());
+      // Place butt/handle near local origin extending along +X
+      model.position.set(-box.min.x, -center.y, -center.z);
+      model.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.castShadow = true;
+        }
+      });
+      orient.add(model);
+      orient.scale.setScalar(scale);
+
+      const holder = new THREE.Group();
+      holder.add(orient);
+
+      // Align rod +X axis along the same forward-up launch direction as procedural rod
+      const rodAxis = new THREE.Vector3(0.06, 0.58, -0.81).normalize();
+      this.glbRodBaseQuat.setFromUnitVectors(new THREE.Vector3(1, 0, 0), rodAxis);
+      holder.quaternion.copy(this.glbRodBaseQuat);
+      holder.position.set(0.02, 0.08, -0.14);
+
+      // Hide procedural rod meshes inside rodPivot
+      for (const child of this.anglerRig.rodPivot.children) {
+        child.visible = false;
+      }
+
+      this.glbRodGroup = holder;
+      this.anglerRig.rodPivot.add(holder);
+    } catch {
+      // Keep procedural flexing rod as graceful fallback
+    }
+  }
+
+  private async preloadHarborPatrolModel(): Promise<void> {
+    try {
+      const loader = new GLTFLoader();
+      const gltf = await loader.loadAsync(HARBOR_PATROL_MODEL_URL);
+      const model = gltf.scene;
+      model.updateMatrixWorld(true);
+
+      const box = new THREE.Box3().setFromObject(model);
+      if (box.isEmpty()) return;
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+
+      // Raw boat is longest along X; scale longest axis to ~6.0 world units
+      const longest = Math.max(0.01, size.x, size.z);
+      const scale = 6.0 / longest;
+
+      const root = new THREE.Group();
+      const hullGroup = new THREE.Group();
+      root.add(hullGroup);
+
+      const inner = new THREE.Group();
+      model.position.set(-center.x, -box.min.y, -center.z);
+      model.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.castShadow = true;
+          obj.receiveShadow = true;
+        }
+      });
+      inner.add(model);
+      // Rotate Y so bow/stern aligns along Z (-Z forward)
+      if (size.x >= size.z) {
+        inner.rotation.y = Math.PI / 2;
+      }
+      inner.scale.setScalar(scale);
+      // Seat hull cleanly into waterline
+      inner.position.y = -0.16;
+      hullGroup.add(inner);
+
+      const propOrPaddle = new THREE.Group();
+      hullGroup.add(propOrPaddle);
+
+      const wake = attachBoatWakeRibbons(root, 3.05, 0.9);
+      this.harborPatrolRig = {
+        root,
+        hullGroup,
+        propOrPaddle,
+        ...wake,
+        isMotorized: true,
+      };
+
+      // If player already selected harbor_patrol while loading, swap in immediately
+      if (this.activeVesselId === 'harbor_patrol') {
+        this.applyBoatRig(this.harborPatrolRig);
+      }
+    } catch {
+      // Keep jon_boat fallback if GLB fails to load
+    }
+  }
+
+  private applyBoatRig(nextRig: ProceduralBoatRig): void {
+    if (this.boatRig === nextRig) return;
+    this.scene.remove(this.boatRig.root);
+    this.boatRig = nextRig;
+    this.kayakGroup = nextRig.root;
+    this.kayakGroup.position.copy(this.kayakPos);
+    this.kayakGroup.rotation.set(0, this.kayakYaw, 0);
+    this.scene.add(this.kayakGroup);
+  }
+
+  public setVessel(vesselId: VesselId): void {
+    this.activeVesselId = vesselId;
+    this.maxBoatSpeed = VESSEL_MAP[vesselId].maxSpeed;
+
+    if (vesselId === 'harbor_patrol') {
+      if (this.harborPatrolRig) {
+        this.applyBoatRig(this.harborPatrolRig);
+      } else {
+        // Clean temporary fallback until rusty_harbor_patrol.glb finishes loading
+        this.applyBoatRig(buildProceduralBoat('jon_boat', { trollingMotor: true }));
+      }
+    } else if (vesselId === 'jon_boat') {
+      this.applyBoatRig(buildProceduralBoat('jon_boat', { trollingMotor: true }));
+    } else {
+      this.applyBoatRig(buildProceduralBoat('kayak'));
+    }
   }
 
   private bindInput(): void {
@@ -266,6 +538,18 @@ export class PlayerController {
     }
 
     updateRodFlex(this.anglerRig, this.rodBend, this.rodLateral, this.rodShake, this.elapsed);
+
+    if (this.glbRodGroup) {
+      const vib = this.rodShake * Math.sin(this.elapsed * 28) * 0.03;
+      this.glbRodFlexEuler.set(
+        this.rodBend * -0.45 + vib,
+        0,
+        this.rodLateral * -0.22
+      );
+      this.glbRodFlexQuat.setFromEuler(this.glbRodFlexEuler);
+      this.glbRodGroup.quaternion.copy(this.glbRodBaseQuat).multiply(this.glbRodFlexQuat);
+    }
+
     this.updateCamera(dt, focusPoint, externalCam);
   }
 
@@ -318,9 +602,11 @@ export class PlayerController {
     // Contact shadow visible & flat on dock/shore
     this.anglerRig.contactShadow.visible = true;
 
-    // Articulated legs + natural knee bend
-    this.anglerRig.leftHip.visible = true;
-    this.anglerRig.rightHip.visible = true;
+    // Articulated legs + natural knee bend (procedural fallback only)
+    if (!this.glbAnglerGroup) {
+      this.anglerRig.leftHip.visible = true;
+      this.anglerRig.rightHip.visible = true;
+    }
     const stride = isMoving ? Math.sin(this.walkPhase) : 0;
     const liftL = isMoving ? Math.max(0, Math.cos(this.walkPhase)) : 0;
     const liftR = isMoving ? Math.max(0, -Math.cos(this.walkPhase)) : 0;
@@ -335,6 +621,15 @@ export class PlayerController {
     const castPitch = -this.castCharge * 0.24 + this.castRelease * 0.2;
     this.anglerRig.bodyGroup.position.y = 0.84 + breath + walkBob;
     this.anglerRig.bodyGroup.rotation.set(castPitch, 0, Math.sin(this.elapsed * 1.3) * 0.018);
+
+    if (this.glbAnglerGroup) {
+      this.glbAnglerGroup.position.set(0, breath + walkBob, 0);
+      this.glbAnglerGroup.rotation.set(
+        castPitch * 0.55,
+        0,
+        isMoving ? Math.sin(this.walkPhase) * 0.04 : Math.sin(this.elapsed * 1.3) * 0.012
+      );
+    }
 
     // Natural head balance
     this.anglerRig.headGroup.rotation.set(-castPitch * 0.45, Math.sin(this.elapsed * 0.9) * 0.05, 0);
@@ -356,11 +651,13 @@ export class PlayerController {
       this.rodLateral * -0.16
     );
 
-    // Docked kayak bobs gently on actual surface waves
+    // Docked vessel bobs gently on actual surface waves
     this.applyKayakWavePose(0);
-    this.kayakRig.paddlePivot.position.set(0, 0.92, -0.45);
-    this.kayakRig.paddlePivot.rotation.set(0.1, 0, 0);
-    this.kayakRig.wakeMat.opacity = 0;
+    if (!this.boatRig.isMotorized) {
+      this.boatRig.propOrPaddle.position.set(0, 0.92, -0.45);
+      this.boatRig.propOrPaddle.rotation.set(0.1, 0, 0);
+    }
+    this.boatRig.wakeMat.opacity = 0;
   }
 
   private updateKayak(dt: number, movementLocked: boolean): void {
@@ -380,7 +677,7 @@ export class PlayerController {
     const accel = throttle > 0 ? 9.5 : throttle < 0 ? 5.2 : 0;
     this.kayakSpeed += throttle * accel * dt;
     this.kayakSpeed *= Math.max(0, 1 - dt * (throttle === 0 ? 1.55 : 0.72));
-    this.kayakSpeed = clamp(this.kayakSpeed, -4.0, 10.6);
+    this.kayakSpeed = clamp(this.kayakSpeed, -4.5, this.maxBoatSpeed);
 
     const bicycleRate = (this.kayakSpeed / this.kayakWheelbase) * Math.tan(this.kayakSteer) * 0.85;
     const pivotRate = Math.abs(this.kayakSpeed) < 1.2 ? this.kayakSteer * 1.25 : 0;
@@ -411,16 +708,51 @@ export class PlayerController {
     this.anglerRig.leftHip.visible = false;
     this.anglerRig.rightHip.visible = false;
 
-    this.anglerGroup.position.set(this.kayakPos.x, waveY - 0.34, this.kayakPos.z);
+    const seatY = VESSEL_SEAT_Y[this.activeVesselId];
+    const seatZ = VESSEL_SEAT_Z[this.activeVesselId];
+    const fwdXSeat = -Math.sin(this.kayakYaw);
+    const fwdZSeat = -Math.cos(this.kayakYaw);
+    this.anglerGroup.position.set(
+      this.kayakPos.x - fwdXSeat * seatZ,
+      waveY + (this.glbAnglerGroup ? seatY : -0.34 + seatY * 0.5),
+      this.kayakPos.z - fwdZSeat * seatZ
+    );
     this.anglerGroup.rotation.set(0, this.kayakYaw, bank * 0.65);
 
     const breath = Math.sin(this.elapsed * 2.0) * 0.015;
-    const isPaddling = !movementLocked && (Math.abs(throttle) > 0.08 || Math.abs(steerIn) > 0.08);
+    const isMovingBoat = !movementLocked && (Math.abs(throttle) > 0.08 || Math.abs(steerIn) > 0.08);
+    const isPaddling = isMovingBoat && !this.boatRig.isMotorized;
     const castPitch = -this.castCharge * 0.22 + this.castRelease * 0.18;
 
     this.anglerRig.bodyGroup.position.y = 0.84 + breath;
 
-    if (isPaddling) {
+    if (this.glbAnglerGroup) {
+      this.glbAnglerGroup.position.set(0, breath, 0);
+      this.glbAnglerGroup.rotation.set(
+        isPaddling ? 0.08 : castPitch * 0.5,
+        isPaddling ? Math.sin(this.paddlePhase) * 0.12 : 0,
+        0
+      );
+    }
+
+    if (this.boatRig.isMotorized) {
+      // Spin trolling motor prop proportional to speed; angler stays ready on rod
+      if (this.speed > 0.15) {
+        this.boatRig.propOrPaddle.rotation.z += dt * (4 + this.speed * 2.5);
+      }
+
+      const rodSwingX = this.castCharge * 0.78 - this.castRelease * 0.45;
+      this.anglerRig.bodyGroup.rotation.set(castPitch, 0, 0);
+      this.anglerRig.headGroup.rotation.set(-castPitch * 0.4, 0, 0);
+
+      this.anglerRig.rightShoulder.rotation.set(lerp(this.anglerRig.rightShoulder.rotation.x, 0.95 - rodSwingX, dt * 12), 0, -0.1);
+      this.anglerRig.rightForearm.rotation.set(0.35 + this.castCharge * 0.35, 0, 0);
+      this.anglerRig.leftShoulder.rotation.set(0.42, 0, 0.14);
+      this.anglerRig.leftForearm.rotation.set(0.34, 0, 0);
+
+      this.anglerRig.rodPivot.position.set(0.36, 0.38, -0.34);
+      this.anglerRig.rodPivot.rotation.set(rodSwingX, 0, this.rodLateral * -0.16);
+    } else if (isPaddling) {
       // Smooth alternating paddle stroke proportional to thrust
       const strokeDir = throttle < 0 ? -1 : 1;
       const strokeRate = 2.6 + Math.min(3.8, this.speed * 0.4);
@@ -428,8 +760,8 @@ export class PlayerController {
 
       const yawSwing = Math.sin(this.paddlePhase) * 0.56;
       const dipTilt = Math.cos(this.paddlePhase) * 0.34;
-      this.kayakRig.paddlePivot.position.set(0, 0.96, -0.48);
-      this.kayakRig.paddlePivot.rotation.set(0.18, yawSwing, dipTilt);
+      this.boatRig.propOrPaddle.position.set(0, 0.96, -0.48);
+      this.boatRig.propOrPaddle.rotation.set(0.18, yawSwing, dipTilt);
 
       // Subtle torso twist driving the paddle stroke
       this.anglerRig.bodyGroup.rotation.set(0.1, yawSwing * 0.28, -dipTilt * 0.12);
@@ -446,8 +778,8 @@ export class PlayerController {
       this.anglerRig.rodPivot.rotation.set(-0.52, -0.35, 0.18);
     } else {
       // Rest paddle cleanly across lap mount while fishing / stopped
-      this.kayakRig.paddlePivot.position.set(0, 0.62, -0.58);
-      this.kayakRig.paddlePivot.rotation.set(0.08, 0, 0);
+      this.boatRig.propOrPaddle.position.set(0, 0.62, -0.58);
+      this.boatRig.propOrPaddle.rotation.set(0.08, 0, 0);
 
       const rodSwingX = this.castCharge * 0.78 - this.castRelease * 0.45;
       this.anglerRig.bodyGroup.rotation.set(castPitch, 0, 0);
@@ -464,11 +796,11 @@ export class PlayerController {
 
     // Crisp V-wake foam ribbons trailing behind the stern proportional to speed
     const wakeStrength = clamp((this.speed - 0.8) / 8.0, 0, 1);
-    this.kayakRig.wakeMat.opacity = wakeStrength * 0.68;
+    this.boatRig.wakeMat.opacity = wakeStrength * 0.68;
     const wakeScaleZ = 0.38 + wakeStrength * 0.85;
     const wakeScaleX = 0.65 + wakeStrength * 0.45;
-    this.kayakRig.wakeLeft.scale.set(wakeScaleX, 1, wakeScaleZ);
-    this.kayakRig.wakeRight.scale.set(wakeScaleX, 1, wakeScaleZ);
+    this.boatRig.wakeLeft.scale.set(wakeScaleX, 1, wakeScaleZ);
+    this.boatRig.wakeRight.scale.set(wakeScaleX, 1, wakeScaleZ);
 
     // Subtle fading stern ripple rings while moving
     if (this.speed > 1.2) {
@@ -505,7 +837,7 @@ export class PlayerController {
     this.kayakPos.y = hCenter;
     this.kayakGroup.position.set(x, hCenter, z);
     this.kayakGroup.rotation.set(0, this.kayakYaw, 0);
-    this.kayakRig.hullGroup.rotation.set(pitch, 0, waveRoll + bankRoll);
+    this.boatRig.hullGroup.rotation.set(pitch, 0, waveRoll + bankRoll);
     return hCenter;
   }
 

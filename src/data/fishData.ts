@@ -2,7 +2,10 @@ export type FishSpeciesId =
   | 'rainbow_trout'
   | 'lake_trout'
   | 'largemouth_bass'
-  | 'white_sturgeon';
+  | 'white_sturgeon'
+  | 'golden_carp'
+  | 'yellow_perch'
+  | 'smallmouth_bass';
 
 export type FishZoneId = 'reeds' | 'shallow_mid' | 'dropoff' | 'deep_basin';
 
@@ -137,6 +140,78 @@ export const FISH_SPECIES: FishSpeciesConfig[] = [
     breachScale: 4.3,
     accentColor: '#8baec2',
   },
+  {
+    id: 'golden_carp',
+    name: 'Golden Carp',
+    subtitle: 'Shallows & Dock Cruiser',
+    description: 'Warm-water bruiser that cruises patiently along the reeds and wooden dock pilings.',
+    zone: 'reeds',
+    zoneLabel: 'Shallows & Docks',
+    spritePath: 'assets/fish/golden_carp.png',
+    turnSpritePath: 'assets/fish/golden_carp_turn.png',
+    preferredDepthFt: [3, 16],
+    preferredBaits: ['worm', 'cut_bait'],
+    weightRangeLbs: [4.5, 16.0],
+    lengthRangeIn: [17, 30],
+    baseValue: 26,
+    valuePerLb: 2.2,
+    maxStamina: 95,
+    surgeSpeed: 6.2,
+    surgePullForce: 1.0,
+    surgeDurationRange: [1.3, 2.2],
+    surgeCooldownRange: [1.5, 2.6],
+    fightStyle: 'balanced',
+    breachScale: 2.3,
+    accentColor: '#d9a441',
+  },
+  {
+    id: 'yellow_perch',
+    name: 'Yellow Perch',
+    subtitle: 'Schooling Panfish',
+    description: 'Striped weed-edge cruiser that flashes quickly at fluttering spoons and nightcrawlers.',
+    zone: 'shallow_mid',
+    zoneLabel: 'Weed Edges & Mid-Shelf',
+    spritePath: 'assets/fish/yellow_perch.png',
+    turnSpritePath: 'assets/fish/yellow_perch_turn.png',
+    preferredDepthFt: [5, 24],
+    preferredBaits: ['deep_jig', 'worm'],
+    weightRangeLbs: [0.5, 2.2],
+    lengthRangeIn: [8, 14.5],
+    baseValue: 14,
+    valuePerLb: 4.5,
+    maxStamina: 48,
+    surgeSpeed: 5.0,
+    surgePullForce: 0.65,
+    surgeDurationRange: [0.8, 1.4],
+    surgeCooldownRange: [1.2, 2.0],
+    fightStyle: 'balanced',
+    breachScale: 1.6,
+    accentColor: '#d4b84a',
+  },
+  {
+    id: 'smallmouth_bass',
+    name: 'Smallmouth Bass',
+    subtitle: 'Bronzeback Acrobatic Fighter',
+    description: 'Patrols rocky drop-offs and explodes on twitching jerkbaits with leaping runs.',
+    zone: 'dropoff',
+    zoneLabel: 'Rocky Drop-Offs',
+    spritePath: 'assets/fish/smallmouth_bass.png',
+    turnSpritePath: 'assets/fish/smallmouth_bass_turn.png',
+    preferredDepthFt: [10, 34],
+    preferredBaits: ['spinner', 'deep_jig'],
+    weightRangeLbs: [1.8, 6.2],
+    lengthRangeIn: [13, 21],
+    baseValue: 32,
+    valuePerLb: 3.8,
+    maxStamina: 88,
+    surgeSpeed: 6.8,
+    surgePullForce: 1.05,
+    surgeDurationRange: [1.1, 1.9],
+    surgeCooldownRange: [1.2, 2.1],
+    fightStyle: 'headshake',
+    breachScale: 2.25,
+    accentColor: '#a68c54',
+  },
 ];
 
 export const FISH_SPECIES_MAP: Record<FishSpeciesId, FishSpeciesConfig> = {
@@ -144,6 +219,9 @@ export const FISH_SPECIES_MAP: Record<FishSpeciesId, FishSpeciesConfig> = {
   largemouth_bass: FISH_SPECIES[1],
   lake_trout: FISH_SPECIES[2],
   white_sturgeon: FISH_SPECIES[3],
+  golden_carp: FISH_SPECIES[4],
+  yellow_perch: FISH_SPECIES[5],
+  smallmouth_bass: FISH_SPECIES[6],
 };
 
 export interface CaughtFishRecord {
