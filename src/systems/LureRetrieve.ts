@@ -69,6 +69,12 @@ const HERO_MODEL_URLS: Partial<Record<FishSpeciesId, string>> = {
   white_sturgeon: 'assets/models/fish/white_sturgeon.glb',
 };
 
+const HERO_MODEL_ROT_OFFSET: Partial<Record<FishSpeciesId, { x?: number; y?: number; z?: number }>> = {
+  // White Sturgeon's wide pectoral fins exceed its vertical height, so auto-roll tips it +90°;
+  // apply -PI/2 Z-roll to restore dorsal fin & scutes upright (+Y) and barbels below (-Y).
+  white_sturgeon: { z: -Math.PI / 2 },
+};
+
 const SPECIES_FALLBACK_TINT: Record<FishSpeciesId, number> = {
   rainbow_trout: 0x6f9e95,
   largemouth_bass: 0x4f7854,
@@ -224,11 +230,19 @@ export class LureRetrieve {
       const avgNegW = negCount > 0 ? negWidthSum / negCount : 0;
       const flipZ = avgNegW > avgPosW ? new THREE.Matrix4().makeRotationY(Math.PI) : null;
 
+      const rotOffset = HERO_MODEL_ROT_OFFSET[speciesId];
+      const rotOffsetMat = rotOffset
+        ? new THREE.Matrix4().makeRotationFromEuler(
+            new THREE.Euler(rotOffset.x ?? 0, rotOffset.y ?? 0, rotOffset.z ?? 0, 'YXZ')
+          )
+        : null;
+
       const finalSize = combined.getSize(new THREE.Vector3());
       const unitScale = targetLength / Math.max(0.01, finalSize.z);
 
       const parts: HeroModelPart[] = rawParts.map((p) => {
         if (flipZ) p.geo.applyMatrix4(flipZ);
+        if (rotOffsetMat) p.geo.applyMatrix4(rotOffsetMat);
         p.geo.scale(unitScale, unitScale, unitScale);
         if (!p.geo.attributes.normal) {
           p.geo.computeVertexNormals();
