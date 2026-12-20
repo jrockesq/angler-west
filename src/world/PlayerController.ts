@@ -23,16 +23,18 @@ const FISHING_ROD_MODEL_URL = 'assets/models/gear/fishing_rod.glb';
 const HARBOR_PATROL_MODEL_URL = 'assets/models/boats/rusty_harbor_patrol.glb';
 
 const VESSEL_SEAT_Y: Record<VesselId, number> = {
-  kayak: 0.12,
-  jon_boat: 0.28,
-  harbor_patrol: 0.65,
+  kayak: -0.44,
+  jon_boat: -0.26,
+  harbor_patrol: 0.22,
 };
 
 const VESSEL_SEAT_Z: Record<VesselId, number> = {
-  kayak: 0.08,
+  kayak: 0.12,
   jon_boat: 0.18,
-  harbor_patrol: 0.9,
+  harbor_patrol: 0.55,
 };
+
+const GLB_ROD_LEN = 2.15;
 
 function createWakeRibbonTexture(): THREE.CanvasTexture {
   const c = document.createElement('canvas');
@@ -251,12 +253,12 @@ export class PlayerController {
       if (box.isEmpty()) return;
       const size = box.getSize(new THREE.Vector3());
 
-      // Determine longest axis (raw fishing_rod.glb is longest along X)
-      const scale = 2.5 / Math.max(0.01, size.x, size.y, size.z);
+      // Verified via vertex inspection: handle+reel sit near max.x, thin tip sits at min.x.
+      // Shift handle/grip to origin (0,0,0) so the tip extends along -X.
+      const scale = GLB_ROD_LEN / Math.max(0.01, size.x);
       const orient = new THREE.Group();
       const center = box.getCenter(new THREE.Vector3());
-      // Place butt/handle near local origin extending along +X
-      model.position.set(-box.min.x, -center.y, -center.z);
+      model.position.set(-box.max.x + 0.18, -center.y, -center.z);
       model.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
           obj.castShadow = true;
@@ -268,11 +270,11 @@ export class PlayerController {
       const holder = new THREE.Group();
       holder.add(orient);
 
-      // Align rod +X axis along the same forward-up launch direction as procedural rod
-      const rodAxis = new THREE.Vector3(0.06, 0.58, -0.81).normalize();
-      this.glbRodBaseQuat.setFromUnitVectors(new THREE.Vector3(1, 0, 0), rodAxis);
+      // Align handle->tip (-X) along forward-upward cast vector (~36 deg above horizontal toward -Z)
+      const rodAxis = new THREE.Vector3(0.04, 0.58, -0.81).normalize();
+      this.glbRodBaseQuat.setFromUnitVectors(new THREE.Vector3(-1, 0, 0), rodAxis);
       holder.quaternion.copy(this.glbRodBaseQuat);
-      holder.position.set(0.02, 0.08, -0.14);
+      holder.position.set(0, 0, 0);
 
       // Hide procedural rod meshes inside rodPivot
       for (const child of this.anglerRig.rodPivot.children) {
@@ -548,6 +550,13 @@ export class PlayerController {
       );
       this.glbRodFlexQuat.setFromEuler(this.glbRodFlexEuler);
       this.glbRodGroup.quaternion.copy(this.glbRodBaseQuat).multiply(this.glbRodFlexQuat);
+
+      // Sync fishing line anchor directly to the flipped (-X) rod tip
+      this.anglerRig.rodTipLocal
+        .set(-GLB_ROD_LEN, 0, 0)
+        .applyQuaternion(this.glbRodGroup.quaternion)
+        .add(this.glbRodGroup.position);
+      this.anglerRig.rodTipLocal.y -= this.rodBend * 0.55;
     }
 
     this.updateCamera(dt, focusPoint, externalCam);
@@ -643,8 +652,12 @@ export class PlayerController {
     this.anglerRig.leftShoulder.rotation.set(0.38 + leftArmSwing, 0, 0.12);
     this.anglerRig.leftForearm.rotation.set(0.32, 0, 0);
 
-    // Rod pivot tracks right hand + casting back-swing/follow-through
-    this.anglerRig.rodPivot.position.set(0.36, 0.38, -0.34);
+    // Rod pivot tracks right hand (lowered to hip/chest height for boy_hoodie.glb)
+    if (this.glbAnglerGroup) {
+      this.anglerRig.rodPivot.position.set(0.32, 0.12, -0.18);
+    } else {
+      this.anglerRig.rodPivot.position.set(0.36, 0.38, -0.34);
+    }
     this.anglerRig.rodPivot.rotation.set(
       rodSwingX,
       0,
@@ -714,7 +727,7 @@ export class PlayerController {
     const fwdZSeat = -Math.cos(this.kayakYaw);
     this.anglerGroup.position.set(
       this.kayakPos.x - fwdXSeat * seatZ,
-      waveY + (this.glbAnglerGroup ? seatY : -0.34 + seatY * 0.5),
+      waveY + (this.glbAnglerGroup ? seatY : -0.34),
       this.kayakPos.z - fwdZSeat * seatZ
     );
     this.anglerGroup.rotation.set(0, this.kayakYaw, bank * 0.65);
@@ -750,7 +763,11 @@ export class PlayerController {
       this.anglerRig.leftShoulder.rotation.set(0.42, 0, 0.14);
       this.anglerRig.leftForearm.rotation.set(0.34, 0, 0);
 
-      this.anglerRig.rodPivot.position.set(0.36, 0.38, -0.34);
+      if (this.glbAnglerGroup) {
+        this.anglerRig.rodPivot.position.set(0.32, 0.12, -0.18);
+      } else {
+        this.anglerRig.rodPivot.position.set(0.36, 0.38, -0.34);
+      }
       this.anglerRig.rodPivot.rotation.set(rodSwingX, 0, this.rodLateral * -0.16);
     } else if (isPaddling) {
       // Smooth alternating paddle stroke proportional to thrust
@@ -790,7 +807,11 @@ export class PlayerController {
       this.anglerRig.leftShoulder.rotation.set(0.42, 0, 0.14);
       this.anglerRig.leftForearm.rotation.set(0.34, 0, 0);
 
-      this.anglerRig.rodPivot.position.set(0.36, 0.38, -0.34);
+      if (this.glbAnglerGroup) {
+        this.anglerRig.rodPivot.position.set(0.32, 0.12, -0.18);
+      } else {
+        this.anglerRig.rodPivot.position.set(0.36, 0.38, -0.34);
+      }
       this.anglerRig.rodPivot.rotation.set(rodSwingX, 0, this.rodLateral * -0.16);
     }
 

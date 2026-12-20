@@ -132,8 +132,9 @@ export class FishingLoop {
   private breachOrigin = new THREE.Vector3();
   private breachApex = 2.1;
 
-  // 3D hero breach (Rainbow Trout GLB) ballistic state
+  // 3D hero breach GLB ballistic state
   private breachHero: HeroBreachInstance | null = null;
+  private breachSizeFactor = 1;
   private readonly breachPos = new THREE.Vector3();
   private readonly breachVel = new THREE.Vector3();
   private breachPrevY = 0;
@@ -448,7 +449,10 @@ export class FishingLoop {
     const heroScale = 1.18 + this.currentSpecimen.sizeRatio * 0.25;
     const hero = this.lureRetrieve.createHeroBreachInstance(this.currentSpecies.id, heroScale);
     if (hero) {
-      // Broadside jump arc across the angler's sightline so the 3D trout reads cleanly
+      this.breachSizeFactor = clamp((hero.baseLen * heroScale) / 1.95, 0.38, 3.0);
+      const sizeT = clamp((this.breachSizeFactor - 0.4) / 2.2, 0, 1);
+
+      // Broadside jump arc across the angler's sightline scaled by real-world fish length
       const toFishX = this.fishWorldPos.x - this.player.position.x;
       const toFishZ = this.fishWorldPos.z - this.player.position.z;
       const dist = Math.max(0.1, Math.hypot(toFishX, toFishZ));
@@ -458,12 +462,19 @@ export class FishingLoop {
       const rightZ = dirX;
       const latSign = this.fishLateralDir !== 0 ? this.fishLateralDir : Math.random() < 0.5 ? -1 : 1;
 
-      this.breachPos.set(this.fishWorldPos.x, -0.35, this.fishWorldPos.z);
+      const launchVy = THREE.MathUtils.lerp(5.2, 8.6, sizeT);
+      const horizSpeed = THREE.MathUtils.lerp(2.4, 4.1, sizeT);
+
+      this.breachPos.set(
+        this.fishWorldPos.x,
+        -0.25 * Math.max(0.75, this.breachSizeFactor * 0.55),
+        this.fishWorldPos.z
+      );
       this.breachPrevY = this.breachPos.y;
       this.breachVel.set(
-        (rightX * latSign * 0.9 + dirX * 0.25) * 3.4,
-        7.2,
-        (rightZ * latSign * 0.9 + dirZ * 0.25) * 3.4
+        (rightX * latSign * 0.9 + dirX * 0.25) * horizSpeed,
+        launchVy,
+        (rightZ * latSign * 0.9 + dirZ * 0.25) * horizSpeed
       );
       this.breachExitedWater = false;
       this.breachReenteredWater = false;
@@ -658,12 +669,17 @@ export class FishingLoop {
       this.breachVel.y -= 17.6 * dt;
       this.breachPos.addScaledVector(this.breachVel, dt);
 
-      // Exact upward surface break splash at y = 0
+      // Exact upward surface break splash at y = 0 (scaled by fish size)
+      const exitRingR = clamp(1.5 + this.breachSizeFactor * 2.1, 2.0, 7.6);
+      const dropCount = Math.round(clamp(5 + this.breachSizeFactor * 9, 7, 28));
+      const dropPower = clamp(0.6 + this.breachSizeFactor * 0.55, 0.72, 2.1);
+      const splashVol = clamp(0.55 + this.breachSizeFactor * 0.5, 0.65, 1.8);
+
       if (!this.breachExitedWater && this.breachPrevY <= 0 && this.breachPos.y > 0) {
         this.breachExitedWater = true;
-        this.world.spawnSplashRing(this.breachPos.x, this.breachPos.z, 4.2, 0xffffff);
-        this.world.spawnWaterSpray(this.breachPos.x, this.breachPos.z, 16, 1.4);
-        this.soundFx.playSplash(1.3);
+        this.world.spawnSplashRing(this.breachPos.x, this.breachPos.z, exitRingR, 0xffffff);
+        this.world.spawnWaterSpray(this.breachPos.x, this.breachPos.z, dropCount, dropPower);
+        this.soundFx.playSplash(splashVol);
       }
 
       // Exact downward re-entry splash at y = 0
@@ -674,9 +690,14 @@ export class FishingLoop {
         this.breachPos.y <= 0
       ) {
         this.breachReenteredWater = true;
-        this.world.spawnSplashRing(this.breachPos.x, this.breachPos.z, 3.8, 0xffffff);
-        this.world.spawnWaterSpray(this.breachPos.x, this.breachPos.z, 14, 1.2);
-        this.soundFx.playSplash(1.05);
+        this.world.spawnSplashRing(this.breachPos.x, this.breachPos.z, exitRingR * 0.9, 0xffffff);
+        this.world.spawnWaterSpray(
+          this.breachPos.x,
+          this.breachPos.z,
+          Math.max(5, Math.round(dropCount * 0.85)),
+          dropPower * 0.88
+        );
+        this.soundFx.playSplash(splashVol * 0.85);
       }
 
       // Velocity-tangent pitch alignment around normalized +Z snout / +Y dorsal
@@ -706,7 +727,8 @@ export class FishingLoop {
         }
       }
 
-      if (this.breachReenteredWater && this.breachPos.y < -0.55) {
+      const clearDepthY = -0.45 * Math.max(0.8, this.breachSizeFactor * 0.5);
+      if (this.breachReenteredWater && this.breachPos.y < clearDepthY) {
         this.fishWorldPos.set(this.breachPos.x, 0.04, this.breachPos.z);
         this.clearBreachHero();
       }

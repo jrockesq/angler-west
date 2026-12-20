@@ -56,14 +56,14 @@ interface UnderwaterFishActor {
   wagPhase: number;
 }
 
-const SPECIES_LENGTH: Record<FishSpeciesId, number> = {
-  rainbow_trout: 1.55,
-  largemouth_bass: 1.65,
-  lake_trout: 2.05,
-  white_sturgeon: 3.0,
-  golden_carp: 1.85,
-  yellow_perch: 1.15,
-  smallmouth_bass: 1.55,
+export const SPECIES_LENGTH: Record<FishSpeciesId, number> = {
+  yellow_perch: 0.68, // ~0.41x bass
+  rainbow_trout: 1.45, // ~0.88x bass
+  smallmouth_bass: 1.5, // ~0.91x bass
+  largemouth_bass: 1.65, // 1.00x baseline
+  golden_carp: 2.15, // ~1.30x bass
+  lake_trout: 2.35, // ~1.42x bass
+  white_sturgeon: 4.35, // ~2.64x bass
 };
 
 const HERO_MODEL_URLS: Partial<Record<FishSpeciesId, string>> = {
