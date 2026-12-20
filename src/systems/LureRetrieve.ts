@@ -18,11 +18,19 @@ interface HeroModelPart {
   material: THREE.Material | THREE.Material[];
 }
 
-interface HeroSwimUniforms {
+export interface HeroSwimUniforms {
   uWagPhase: { value: number };
   uWagAmp: { value: number };
   uHalfLen: { value: number };
   uBodyLen: { value: number };
+}
+
+export interface HeroBreachInstance {
+  root: THREE.Group;
+  uniforms: HeroSwimUniforms;
+  materials: THREE.Material[];
+  baseLen: number;
+  sizeScale: number;
 }
 
 interface UnderwaterFishActor {
@@ -352,6 +360,73 @@ export class LureRetrieve {
       posAttr.setX(i, actor.baseX[i] + bend);
     }
     posAttr.needsUpdate = true;
+  }
+
+  /**
+   * Creates a reusable 3D hero breach instance sharing the normalized template geometries,
+   * with fresh cloned materials wired to the GPU spine-wave swim shader.
+   */
+  public createHeroBreachInstance(
+    speciesId: FishSpeciesId,
+    sizeScale = 1.2
+  ): HeroBreachInstance | null {
+    const parts = this.heroModels.get(speciesId);
+    if (!parts || parts.length === 0) return null;
+
+    const baseLen = SPECIES_LENGTH[speciesId];
+    const heroUniforms: HeroSwimUniforms = {
+      uWagPhase: { value: 0 },
+      uWagAmp: { value: 0.1 * baseLen },
+      uHalfLen: { value: baseLen * 0.5 },
+      uBodyLen: { value: baseLen },
+    };
+
+    const materials: THREE.Material[] = [];
+    const root = new THREE.Group();
+
+    const patch = (src: THREE.Material): THREE.Material => {
+      const m = src.clone();
+      if ('fog' in m) m.fog = true;
+      if ('emissive' in m && m.emissive instanceof THREE.Color) {
+        m.emissive.setHex(0x000000);
+      }
+      if ('roughness' in m && typeof m.roughness === 'number') {
+        m.roughness = Math.max(m.roughness, 0.42);
+      }
+      m.customProgramCacheKey = () => 'aw-hero-fish-swim-v1';
+      m.onBeforeCompile = (shader) => {
+        shader.uniforms.uWagPhase = heroUniforms.uWagPhase;
+        shader.uniforms.uWagAmp = heroUniforms.uWagAmp;
+        shader.uniforms.uHalfLen = heroUniforms.uHalfLen;
+        shader.uniforms.uBodyLen = heroUniforms.uBodyLen;
+        shader.vertexShader = shader.vertexShader
+          .replace(
+            '#include <common>',
+            `#include <common>
+            uniform float uWagPhase;
+            uniform float uWagAmp;
+            uniform float uHalfLen;
+            uniform float uBodyLen;`
+          )
+          .replace(
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+            float fishT = clamp((uHalfLen - transformed.z) / max(0.001, uBodyLen), 0.0, 1.0);
+            transformed.x += sin(uWagPhase - fishT * 5.2) * uWagAmp * (fishT * fishT);`
+          );
+      };
+      materials.push(m);
+      return m;
+    };
+
+    for (const part of parts) {
+      const mat = Array.isArray(part.material) ? part.material.map(patch) : patch(part.material);
+      const mesh = new THREE.Mesh(part.geometry, mat);
+      root.add(mesh);
+    }
+
+    root.scale.setScalar(sizeScale);
+    return { root, uniforms: heroUniforms, materials, baseLen, sizeScale };
   }
 
   /**

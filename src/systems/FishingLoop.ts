@@ -12,7 +12,12 @@ import {
 import type { GearConfig } from '../data/gearData';
 import type { LakeWorld } from '../world/LakeWorld';
 import type { PlayerController } from '../world/PlayerController';
-import { LureRetrieve, type ChaseStatus, type LureAction } from './LureRetrieve';
+import {
+  LureRetrieve,
+  type ChaseStatus,
+  type HeroBreachInstance,
+  type LureAction,
+} from './LureRetrieve';
 
 export type RetrieveCamMode = 'SEGA_LURE' | 'SURFACE';
 
@@ -126,6 +131,19 @@ export class FishingLoop {
   private breachDuration = 0.72;
   private breachOrigin = new THREE.Vector3();
   private breachApex = 2.1;
+
+  // 3D hero breach (Rainbow Trout GLB) ballistic state
+  private breachHero: HeroBreachInstance | null = null;
+  private readonly breachPos = new THREE.Vector3();
+  private readonly breachVel = new THREE.Vector3();
+  private breachPrevY = 0;
+  private breachExitedWater = false;
+  private breachReenteredWater = false;
+  private breachWagPhase = 0;
+  private readonly dryTint = new THREE.Color(0xffffff);
+  private readonly waterTint = new THREE.Color(0x98c2c0);
+  private readonly tmpTint = new THREE.Color();
+  private readonly tmpMouth = new THREE.Vector3();
 
   // Live input state
   private isHoldingCastOrReel = false;
@@ -339,6 +357,13 @@ export class FishingLoop {
     }
   }
 
+  private clearBreachHero(): void {
+    if (!this.breachHero) return;
+    this.scene.remove(this.breachHero.root);
+    for (const m of this.breachHero.materials) m.dispose();
+    this.breachHero = null;
+  }
+
   public resetToIdle(): void {
     this.state = 'IDLE';
     this.chargePower = 0;
@@ -349,6 +374,7 @@ export class FishingLoop {
     this.fromRetrieveStrike = false;
     this.breachActive = false;
     this.breachSprite.visible = false;
+    this.clearBreachHero();
     this.bobberGroup.visible = false;
     this.lineMesh.visible = false;
     this.lureRetrieve.stop();
@@ -411,14 +437,50 @@ export class FishingLoop {
   }
 
   private triggerSurfaceBreach(): void {
-    if (!this.currentSpecies || this.breachActive) return;
+    if (!this.currentSpecies || !this.currentSpecimen || this.breachActive || this.breachHero) {
+      return;
+    }
 
+    this.isRevealed = true;
+    this.guaranteedBreachDone = true;
+
+    // Prefer true 3D ballistic jump for hero GLB species (Rainbow Trout)
+    const heroScale = 1.18 + this.currentSpecimen.sizeRatio * 0.25;
+    const hero = this.lureRetrieve.createHeroBreachInstance(this.currentSpecies.id, heroScale);
+    if (hero) {
+      // Broadside jump arc across the angler's sightline so the 3D trout reads cleanly
+      const toFishX = this.fishWorldPos.x - this.player.position.x;
+      const toFishZ = this.fishWorldPos.z - this.player.position.z;
+      const dist = Math.max(0.1, Math.hypot(toFishX, toFishZ));
+      const dirX = toFishX / dist;
+      const dirZ = toFishZ / dist;
+      const rightX = -dirZ;
+      const rightZ = dirX;
+      const latSign = this.fishLateralDir !== 0 ? this.fishLateralDir : Math.random() < 0.5 ? -1 : 1;
+
+      this.breachPos.set(this.fishWorldPos.x, -0.35, this.fishWorldPos.z);
+      this.breachPrevY = this.breachPos.y;
+      this.breachVel.set(
+        (rightX * latSign * 0.9 + dirX * 0.25) * 3.4,
+        7.2,
+        (rightZ * latSign * 0.9 + dirZ * 0.25) * 3.4
+      );
+      this.breachExitedWater = false;
+      this.breachReenteredWater = false;
+      this.breachWagPhase = Math.random() * Math.PI * 2;
+
+      hero.root.rotation.order = 'YXZ';
+      hero.root.position.copy(this.breachPos);
+      this.scene.add(hero.root);
+      this.breachHero = hero;
+      return;
+    }
+
+    // Fallback billboarded Style 3 breach sprite for the other 3 species
     const tex =
       this.turnTextures.get(this.currentSpecies.id) ??
       this.swimTextures.get(this.currentSpecies.id);
 
-    this.isRevealed = true;
-    this.guaranteedBreachDone = true;
     this.world.spawnSplashRing(this.fishWorldPos.x, this.fishWorldPos.z, 4.4, 0xffffff);
     this.world.spawnWaterSpray(this.fishWorldPos.x, this.fishWorldPos.z, 16, 1.45);
     this.soundFx.playSplash(1.3);
@@ -589,15 +651,76 @@ export class FishingLoop {
         break;
     }
 
-    // Animate airborne billboarded breach sprite independent of fight frame
+    // Animate true 3D ballistic hero breach (Rainbow Trout GLB)
+    if (this.breachHero) {
+      const hero = this.breachHero;
+      this.breachPrevY = this.breachPos.y;
+      this.breachVel.y -= 17.6 * dt;
+      this.breachPos.addScaledVector(this.breachVel, dt);
+
+      // Exact upward surface break splash at y = 0
+      if (!this.breachExitedWater && this.breachPrevY <= 0 && this.breachPos.y > 0) {
+        this.breachExitedWater = true;
+        this.world.spawnSplashRing(this.breachPos.x, this.breachPos.z, 4.2, 0xffffff);
+        this.world.spawnWaterSpray(this.breachPos.x, this.breachPos.z, 16, 1.4);
+        this.soundFx.playSplash(1.3);
+      }
+
+      // Exact downward re-entry splash at y = 0
+      if (
+        this.breachExitedWater &&
+        !this.breachReenteredWater &&
+        this.breachPrevY > 0 &&
+        this.breachPos.y <= 0
+      ) {
+        this.breachReenteredWater = true;
+        this.world.spawnSplashRing(this.breachPos.x, this.breachPos.z, 3.8, 0xffffff);
+        this.world.spawnWaterSpray(this.breachPos.x, this.breachPos.z, 14, 1.2);
+        this.soundFx.playSplash(1.05);
+      }
+
+      // Velocity-tangent pitch alignment around normalized +Z snout / +Y dorsal
+      const horizSpeed = Math.hypot(this.breachVel.x, this.breachVel.z);
+      const yaw = Math.atan2(this.breachVel.x, this.breachVel.z);
+      const pitch = clamp(-Math.atan2(this.breachVel.y, Math.max(0.8, horizSpeed)), -0.95, 0.95);
+
+      // Dynamic mid-air headshake/tail-thrash & subtle body roll
+      const airborne = clamp((this.breachPos.y + 0.1) / 0.5, 0, 1);
+      const wagRate = 9.0 + (28.0 - 9.0) * airborne;
+      this.breachWagPhase += dt * wagRate;
+      const wagAmp = hero.baseLen * (0.09 + (0.23 - 0.09) * airborne);
+      const roll = clamp(Math.sin(this.breachWagPhase * 0.55) * 0.36 * airborne, -0.42, 0.42);
+
+      hero.uniforms.uWagPhase.value = this.breachWagPhase;
+      hero.uniforms.uWagAmp.value = wagAmp;
+
+      hero.root.position.copy(this.breachPos);
+      hero.root.rotation.set(pitch, yaw, roll);
+
+      // Smooth sunlit wet-scale tint in air -> murky teal underwater tint below y = 0
+      const submerge = clamp(-this.breachPos.y / 0.45, 0, 1);
+      this.tmpTint.copy(this.dryTint).lerp(this.waterTint, submerge);
+      for (const m of hero.materials) {
+        if ('color' in m && m.color instanceof THREE.Color) {
+          m.color.copy(this.tmpTint);
+        }
+      }
+
+      if (this.breachReenteredWater && this.breachPos.y < -0.55) {
+        this.fishWorldPos.set(this.breachPos.x, 0.04, this.breachPos.z);
+        this.clearBreachHero();
+      }
+    }
+
+    // Animate airborne billboarded breach sprite independent of fight frame (other 3 species)
     if (this.breachActive) {
       this.breachT += dt;
       const u = this.breachT / this.breachDuration;
       if (u >= 1) {
         this.breachActive = false;
         this.breachSprite.visible = false;
-        this.world.spawnSplashRing(this.fishWorldPos.x, this.fishWorldPos.z, 3.8, 0xffffff);
-        this.world.spawnWaterSpray(this.fishWorldPos.x, this.fishWorldPos.z, 12, 1.2);
+        this.world.spawnSplashRing(this.breachSprite.position.x, this.breachSprite.position.z, 3.8, 0xffffff);
+        this.world.spawnWaterSpray(this.breachSprite.position.x, this.breachSprite.position.z, 12, 1.2);
       } else {
         const arcY = Math.sin(u * Math.PI) * this.breachApex;
         const driftX = this.fishLateralDir * u * 1.35;
@@ -715,10 +838,16 @@ export class FishingLoop {
     this.tension = clamp(this.tension, 0, 100);
     this.stamina = Math.max(0, this.stamina);
 
-    // Update rod bend & fishing line straight from rod tip to fish!
+    // Update rod bend & fishing line straight from rod tip to fish (or leaping trout snout!)
     const tNorm = this.tension / 100;
     this.player.setRodBend(0.22 + tNorm * 0.88, steerIn * 0.45, tNorm > 0.7 ? tNorm : 0);
-    this.updateFishingLine(this.fishWorldPos, (1 - tNorm) * 0.7, tNorm);
+    if (this.breachHero) {
+      this.tmpMouth.set(0, 0, this.breachHero.baseLen * 0.5);
+      this.breachHero.root.localToWorld(this.tmpMouth);
+      this.updateFishingLine(this.tmpMouth, (1 - tNorm) * 0.35, tNorm);
+    } else {
+      this.updateFishingLine(this.fishWorldPos, (1 - tNorm) * 0.7, tNorm);
+    }
 
     // Snap check
     if (this.tension >= 99.5) {
@@ -765,6 +894,7 @@ export class FishingLoop {
     this.state = 'LANDED';
     this.breachActive = false;
     this.breachSprite.visible = false;
+    this.clearBreachHero();
     this.bobberGroup.visible = false;
     this.lineMesh.visible = false;
     this.player.setRodBend(0, 0, 0);
