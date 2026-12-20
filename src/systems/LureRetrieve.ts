@@ -8,31 +8,42 @@ import {
 import type { LakeWorld } from '../world/LakeWorld';
 
 export type ChaseStatus = 'NONE' | 'CURIOUS' | 'FOLLOW' | 'STRIKE';
+export type LureAction = 'SINKING' | 'DIVING' | 'PAUSED' | 'TWITCH';
 
 type FishAIState = 'CRUISE' | 'CURIOUS' | 'FOLLOW' | 'STRIKE';
 
 interface UnderwaterFishActor {
   species: FishSpeciesConfig;
   root: THREE.Group;
-  tailPivot: THREE.Group;
+  mesh: THREE.Mesh;
+  geometry: THREE.PlaneGeometry;
+  material: THREE.MeshStandardMaterial;
+  baseX: Float32Array;
+  normT: Float32Array; // 0 = snout (+Z), 1 = tail (-Z)
+  bodyLen: number;
   pos: THREE.Vector3;
   yaw: number;
   speed: number;
   state: FishAIState;
+  hesitateTimer: number;
   followTime: number;
   patrolTarget: THREE.Vector3;
   patrolTimer: number;
   wagPhase: number;
 }
 
-const SPECIES_PALETTE: Record<
-  FishSpeciesId,
-  { back: number; side: number; belly: number; fin: number; lengthScale: number }
-> = {
-  rainbow_trout: { back: 0x3b6f60, side: 0xd96e8a, belly: 0xdce2d8, fin: 0x9aa48a, lengthScale: 1.0 },
-  largemouth_bass: { back: 0x335830, side: 0x5d7a47, belly: 0xd9dcc0, fin: 0x4b633c, lengthScale: 1.08 },
-  lake_trout: { back: 0x364746, side: 0x62736d, belly: 0xcbd2cc, fin: 0x55645f, lengthScale: 1.28 },
-  white_sturgeon: { back: 0x455866, side: 0x768996, belly: 0xcfd6da, fin: 0x627683, lengthScale: 1.65 },
+const SPECIES_LENGTH: Record<FishSpeciesId, number> = {
+  rainbow_trout: 1.55,
+  largemouth_bass: 1.65,
+  lake_trout: 2.05,
+  white_sturgeon: 3.0,
+};
+
+const SPECIES_FALLBACK_TINT: Record<FishSpeciesId, number> = {
+  rainbow_trout: 0x6f9e95,
+  largemouth_bass: 0x4f7854,
+  lake_trout: 0x5c7574,
+  white_sturgeon: 0x688292,
 };
 
 function clamp(v: number, min: number, max: number): number {
@@ -47,26 +58,30 @@ function lerpAngle(a: number, b: number, t: number): number {
 }
 
 /**
- * Sega Bass Fishing-style underwater crankbait retrieve and low-poly chase AI.
+ * Sega Bass Fishing-style underwater crankbait retrieve and flexing Style 3 fish AI.
  *
- * Spawns 3-4 lightweight procedural fish near the cast depth band weighted by
- * rollCatchAtDepth(depthFt, baitId). Fish cruise in the murky teal haze, turn
- * CURIOUS, FOLLOW behind the wobbling crankbait, and STRIKE on a twitch/pause
- * or sustained close follow.
+ * Uses the exact preloaded Style 3 PNGs mapped onto 14-segment double-sided planes
+ * with head-anchored sine-wave spine flex, tinted softly into the murky teal fog.
+ * Spawns 0-2 fish further out in the sightline with picky chase/hesitation/twitch AI.
  */
 export class LureRetrieve {
   public readonly group = new THREE.Group();
   public active = false;
 
   private readonly world: LakeWorld;
+  private readonly swimTextures: Map<FishSpeciesId, THREE.Texture>;
   private readonly onStrike: (species: FishSpeciesConfig) => void;
 
   // Crankbait lure
   private readonly lureGroup = new THREE.Group();
   private readonly lurePos = new THREE.Vector3();
   private lureSpeed = 0;
+  private lurePitch = 0;
   private wobblePhase = 0;
   private twitchTimer = 0;
+  private settleTimer = 0;
+  private reelHoldTime = 0;
+  private wasReeling = false;
   private retrieveDir = new THREE.Vector3(0, 0, 1);
 
   // Chase fish actors
@@ -79,8 +94,14 @@ export class LureRetrieve {
   private readonly camPos = new THREE.Vector3();
   private readonly camLook = new THREE.Vector3();
 
-  constructor(scene: THREE.Scene, world: LakeWorld, onStrike: (species: FishSpeciesConfig) => void) {
+  constructor(
+    scene: THREE.Scene,
+    world: LakeWorld,
+    swimTextures: Map<FishSpeciesId, THREE.Texture>,
+    onStrike: (species: FishSpeciesConfig) => void
+  ) {
     this.world = world;
+    this.swimTextures = swimTextures;
     this.onStrike = onStrike;
     this.buildCrankbait();
     this.group.visible = false;
@@ -135,49 +156,73 @@ export class LureRetrieve {
     this.group.add(this.lureGroup);
   }
 
-  private buildLowPolyFishMesh(species: FishSpeciesConfig): { root: THREE.Group; tailPivot: THREE.Group } {
-    const pal = SPECIES_PALETTE[species.id];
+  /**
+   * Builds a smooth 14-segment 3D-textured flexing fish mesh using the species'
+   * preloaded Style 3 PNG, tinted gently into the murky teal fog.
+   *
+   * After rotateY(-PI/2), the right-facing PNG snout (u = 1) points along local +Z
+   * (swim direction), tail (u = 0) points along -Z, dorsal stays +Y, and spine flex
+   * displaces local X laterally.
+   */
+  private buildFlexingFishMesh(species: FishSpeciesConfig): {
+    root: THREE.Group;
+    mesh: THREE.Mesh;
+    geometry: THREE.PlaneGeometry;
+    material: THREE.MeshStandardMaterial;
+    baseX: Float32Array;
+    normT: Float32Array;
+    bodyLen: number;
+  } {
+    const tex = this.swimTextures.get(species.id);
+    const img = tex?.image as HTMLImageElement | undefined;
+    const aspect = img && img.height > 0 ? img.width / img.height : 2.3;
+
+    const sizeJitter = 0.88 + Math.random() * 0.28;
+    const bodyLen = SPECIES_LENGTH[species.id] * sizeJitter;
+    const bodyH = bodyLen / Math.max(1.2, aspect);
+
+    const geometry = new THREE.PlaneGeometry(bodyLen, bodyH, 14, 2);
+    // Align right-facing texture (+X) so snout points forward along +Z swim axis
+    geometry.rotateY(-Math.PI / 2);
+
+    const posAttr = geometry.attributes.position as THREE.BufferAttribute;
+    const baseX = new Float32Array(posAttr.count);
+    const normT = new Float32Array(posAttr.count);
+    const halfLen = Math.max(0.01, bodyLen * 0.5);
+
+    for (let i = 0; i < posAttr.count; i++) {
+      baseX[i] = posAttr.getX(i);
+      const z = posAttr.getZ(i);
+      // t = 0 at snout (+halfLen), t = 1 at tail (-halfLen)
+      normT[i] = clamp((halfLen - z) / bodyLen, 0, 1);
+    }
+
+    const material = new THREE.MeshStandardMaterial({
+      map: tex ?? null,
+      color: tex ? 0x9ac2c0 : SPECIES_FALLBACK_TINT[species.id],
+      roughness: 0.68,
+      metalness: 0.05,
+      side: THREE.DoubleSide,
+      alphaTest: tex ? 0.16 : 0,
+      fog: true,
+    });
+
+    const mesh = new THREE.Mesh(geometry, material);
     const root = new THREE.Group();
+    root.add(mesh);
 
-    const backMat = new THREE.MeshStandardMaterial({ color: pal.back, roughness: 0.55, flatShading: true });
-    const sideMat = new THREE.MeshStandardMaterial({ color: pal.side, roughness: 0.58, flatShading: true });
-    const bellyMat = new THREE.MeshStandardMaterial({ color: pal.belly, roughness: 0.62, flatShading: true });
-    const finMat = new THREE.MeshStandardMaterial({ color: pal.fin, roughness: 0.68, flatShading: true });
+    return { root, mesh, geometry, material, baseX, normT, bodyLen };
+  }
 
-    // Local +Z is snout/head, -Z is tail
-    const torso = new THREE.Mesh(new THREE.ConeGeometry(0.32, 1.45, 5), sideMat);
-    torso.rotation.x = Math.PI / 2;
-    torso.scale.set(0.62, 1.0, 1.0);
-    torso.position.z = 0.15;
-    root.add(torso);
-
-    const head = new THREE.Mesh(new THREE.ConeGeometry(0.32, 0.68, 5), backMat);
-    head.rotation.x = Math.PI / 2;
-    head.scale.set(0.62, 1.0, 1.0);
-    head.position.z = -0.35;
-    root.add(head);
-
-    // Subtle belly & dorsal wedge for crisp fish silhouette in murky haze
-    const dorsal = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.28, 0.52), finMat);
-    dorsal.position.set(0, 0.28, -0.05);
-    dorsal.rotation.x = -0.3;
-    root.add(dorsal);
-
-    const belly = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.14, 0.92), bellyMat);
-    belly.position.set(0, -0.17, 0.0);
-    root.add(belly);
-
-    // Articulated tail fin pivot
-    const tailPivot = new THREE.Group();
-    tailPivot.position.set(0, 0, -0.58);
-    const tailFin = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.56, 0.42), finMat);
-    tailFin.position.set(0, 0, -0.2);
-    tailFin.rotation.x = 0.18;
-    tailPivot.add(tailFin);
-    root.add(tailPivot);
-
-    root.scale.setScalar(pal.lengthScale * (0.85 + Math.random() * 0.28));
-    return { root, tailPivot };
+  private applySpineFlex(actor: UnderwaterFishActor, wagAmp: number): void {
+    const posAttr = actor.geometry.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < posAttr.count; i++) {
+      const t = actor.normT[i];
+      const mask = t * t; // head-anchored quadratic envelope
+      const bend = Math.sin(actor.wagPhase - t * 5.2) * wagAmp * mask;
+      posAttr.setX(i, actor.baseX[i] + bend);
+    }
+    posAttr.needsUpdate = true;
   }
 
   public start(landingPos: THREE.Vector3, anglerPos: THREE.Vector3, baitId: BaitId): void {
@@ -187,7 +232,11 @@ export class LureRetrieve {
     this.hitStopTimer = 0;
     this.followStatus = 'NONE';
     this.lureSpeed = 0;
+    this.lurePitch = 0.35;
     this.twitchTimer = 0;
+    this.settleTimer = 0.65;
+    this.reelHoldTime = 0;
+    this.wasReeling = false;
 
     // Start crankbait just beneath the splashdown point
     this.lurePos.set(landingPos.x, -0.75, landingPos.z);
@@ -195,42 +244,56 @@ export class LureRetrieve {
     this.lureGroup.position.copy(this.lurePos);
     this.group.visible = true;
 
-    // Spawn 3-4 low-poly chase fish weighted by actual depth at landing point + bait
+    // Realistic abundance: 0 (~28%), 1 (~44%), or 2 (~28%) fish per cast
+    const roll = Math.random();
+    const fishCount = roll < 0.28 ? 0 : roll < 0.72 ? 1 : 2;
     const depthFt = this.world.getWaterDepthFt(landingPos.x, landingPos.z);
-    const fishCount = 3 + (Math.random() < 0.5 ? 1 : 0);
+    const rightX = -this.retrieveDir.z;
+    const rightZ = this.retrieveDir.x;
+
     for (let i = 0; i < fishCount; i++) {
       const species = rollCatchAtDepth(depthFt, baitId);
-      const { root, tailPivot } = this.buildLowPolyFishMesh(species);
+      const built = this.buildFlexingFishMesh(species);
 
-      // Scatter slightly ahead/beside the retrieve corridor in the murky haze
-      const side = (i % 2 === 0 ? -1 : 1) * (2.8 + Math.random() * 4.5);
-      const ahead = 2.5 + Math.random() * 9.0;
-      const rightX = -this.retrieveDir.z;
-      const rightZ = this.retrieveDir.x;
+      // Spread spawns further out in the hazy sightline rather than on top of the splash
+      const side = (i % 2 === 0 ? -1 : 1) * (4.5 + Math.random() * 5.0);
+      const ahead = 8.5 + Math.random() * 9.0;
 
       const fx = landingPos.x + this.retrieveDir.x * ahead + rightX * side;
       const fz = landingPos.z + this.retrieveDir.z * ahead + rightZ * side;
       const bedY = this.world.getTerrainHeight(fx, fz);
-      const fy = clamp(-1.2 - Math.random() * 2.2, Math.min(-0.9, bedY + 0.7), -0.8);
+      const fy = clamp(-1.3 - Math.random() * 2.2, Math.min(-0.95, bedY + 0.75), -0.85);
 
-      root.position.set(fx, fy, fz);
+      built.root.position.set(fx, fy, fz);
       const yaw = Math.random() * Math.PI * 2;
-      root.rotation.y = yaw;
-      this.group.add(root);
+      built.root.rotation.y = yaw;
+      this.group.add(built.root);
 
-      this.fishActors.push({
+      const actor: UnderwaterFishActor = {
         species,
-        root,
-        tailPivot,
-        pos: root.position,
+        root: built.root,
+        mesh: built.mesh,
+        geometry: built.geometry,
+        material: built.material,
+        baseX: built.baseX,
+        normT: built.normT,
+        bodyLen: built.bodyLen,
+        pos: built.root.position,
         yaw,
-        speed: 1.4,
+        speed: 1.2,
         state: 'CRUISE',
+        hesitateTimer: 0,
         followTime: 0,
-        patrolTarget: new THREE.Vector3(fx + (Math.random() - 0.5) * 8, fy, fz + (Math.random() - 0.5) * 8),
-        patrolTimer: 1.5 + Math.random() * 2.0,
+        patrolTarget: new THREE.Vector3(
+          fx + (Math.random() - 0.5) * 10,
+          fy,
+          fz + (Math.random() - 0.5) * 10
+        ),
+        patrolTimer: 2.0 + Math.random() * 2.4,
         wagPhase: Math.random() * Math.PI * 2,
-      });
+      };
+      this.applySpineFlex(actor, 0.08 * built.bodyLen);
+      this.fishActors.push(actor);
     }
   }
 
@@ -246,6 +309,8 @@ export class LureRetrieve {
   private clearFishActors(): void {
     for (const actor of this.fishActors) {
       this.group.remove(actor.root);
+      actor.geometry.dispose();
+      actor.material.dispose();
     }
     this.fishActors = [];
   }
@@ -254,12 +319,11 @@ export class LureRetrieve {
   public triggerTwitch(): void {
     if (!this.active || this.strikeFired) return;
     this.twitchTimer = 0.28;
-    this.lureSpeed = Math.max(this.lureSpeed, 5.2);
+    this.lureSpeed = Math.max(this.lureSpeed, 5.0);
 
-    // Reward well-timed twitch while a fish is shadowing or curious
     for (const f of this.fishActors) {
       const dist = f.pos.distanceTo(this.lurePos);
-      if ((f.state === 'FOLLOW' && dist < 4.8) || (f.state === 'CURIOUS' && dist < 3.4)) {
+      if ((f.state === 'FOLLOW' && dist < 5.5) || (f.state === 'CURIOUS' && dist < 3.6)) {
         f.state = 'STRIKE';
         this.followStatus = 'STRIKE';
         break;
@@ -269,6 +333,17 @@ export class LureRetrieve {
 
   public getLurePosition(): THREE.Vector3 {
     return this.lurePos;
+  }
+
+  public getLureDepthFt(): number {
+    return Math.max(0, -this.lurePos.y * 2.4);
+  }
+
+  public getLureAction(): LureAction {
+    if (this.twitchTimer > 0) return 'TWITCH';
+    if (this.settleTimer > 0) return 'SINKING';
+    if (this.wasReeling) return 'DIVING';
+    return 'PAUSED';
   }
 
   public getFollowStatus(): ChaseStatus {
@@ -307,7 +382,7 @@ export class LureRetrieve {
   }
 
   /**
-   * Updates crankbait retrieve & chase AI.
+   * Updates crankbait retrieve & picky flexing-fish chase AI.
    * Returns `true` if the lure has been reeled all the way back to the angler.
    */
   public update(dt: number, isReeling: boolean, anglerPos: THREE.Vector3): boolean {
@@ -318,6 +393,16 @@ export class LureRetrieve {
       return false;
     }
 
+    // Track intentional reel -> pause transition (great strike trigger!)
+    const justPaused = this.wasReeling && !isReeling && this.reelHoldTime > 0.4;
+    if (isReeling) {
+      this.reelHoldTime += dt;
+      this.settleTimer = 0;
+    } else {
+      this.reelHoldTime = 0;
+    }
+    this.wasReeling = isReeling;
+
     // Update retrieve direction toward angler/kayak
     const toAnglerX = anglerPos.x - this.lurePos.x;
     const toAnglerZ = anglerPos.z - this.lurePos.z;
@@ -327,35 +412,43 @@ export class LureRetrieve {
     }
     this.retrieveDir.set(toAnglerX / distToAngler, 0, toAnglerZ / distToAngler);
 
-    // Crankbait motion: dives & wobbles when reeled, slowly suspends/floats when paused
+    // Crankbait depth behavior: initial settle sink -> diving on reel -> buoyant suspend/float when paused
+    if (this.settleTimer > 0) {
+      this.settleTimer = Math.max(0, this.settleTimer - dt);
+    }
     if (this.twitchTimer > 0) {
       this.twitchTimer = Math.max(0, this.twitchTimer - dt);
     }
-    const targetSpeed = isReeling ? 3.8 : this.twitchTimer > 0 ? 4.8 : 0.25;
+
+    const targetSpeed = isReeling ? 3.7 : this.twitchTimer > 0 ? 4.8 : 0.2;
     this.lureSpeed += (targetSpeed - this.lureSpeed) * Math.min(1, dt * 6.5);
 
     const bedY = this.world.getTerrainHeight(this.lurePos.x, this.lurePos.z);
     const maxDiveY = Math.max(bedY + 0.72, -Math.min(Math.abs(bedY) * 0.72, 4.6));
-    const diveVel = isReeling ? -1.45 : 0.55;
+    const verticalVel = isReeling ? -1.4 : this.settleTimer > 0 ? -0.95 : 0.5;
 
     if (!this.strikeFired) {
       this.lurePos.x += this.retrieveDir.x * this.lureSpeed * dt;
       this.lurePos.z += this.retrieveDir.z * this.lureSpeed * dt;
-      this.lurePos.y = clamp(this.lurePos.y + diveVel * dt, Math.min(-0.45, maxDiveY), -0.42);
+      this.lurePos.y = clamp(this.lurePos.y + verticalVel * dt, Math.min(-0.45, maxDiveY), -0.42);
     }
 
+    // Distinct visual pitch: nose down when diving/sinking, nose up when pausing/floating
+    const targetPitch = isReeling ? 0.3 : this.settleTimer > 0 ? 0.22 : -0.14;
+    this.lurePitch += (targetPitch - this.lurePitch) * Math.min(1, dt * 6);
+
     // Side-to-side diving crankbait wobble
-    this.wobblePhase += dt * (4.0 + this.lureSpeed * 4.5);
-    const wobbleAmp = clamp(this.lureSpeed / 4.2, 0.08, 1.0);
+    this.wobblePhase += dt * (3.6 + this.lureSpeed * 4.4);
+    const wobbleAmp = clamp(this.lureSpeed / 4.2, 0.06, 1.0);
     const lureYaw = Math.atan2(this.retrieveDir.x, this.retrieveDir.z);
     this.lureGroup.position.copy(this.lurePos);
     this.lureGroup.rotation.set(
-      (isReeling ? 0.24 : -0.06) + Math.sin(this.twitchTimer * 26) * 0.14,
+      this.lurePitch + Math.sin(this.twitchTimer * 26) * 0.14,
       lureYaw + Math.sin(this.wobblePhase) * 0.24 * wobbleAmp,
-      Math.cos(this.wobblePhase) * 0.32 * wobbleAmp + (this.twitchTimer > 0 ? 0.45 : 0)
+      Math.cos(this.wobblePhase) * 0.3 * wobbleAmp + (this.twitchTimer > 0 ? 0.42 : 0)
     );
 
-    // Update low-poly chase fish AI
+    // Update low-poly flexing Style 3 fish AI
     let bestStatus: ChaseStatus = 'NONE';
 
     for (const f of this.fishActors) {
@@ -364,27 +457,29 @@ export class LureRetrieve {
       const toLureZ = this.lurePos.z - f.pos.z;
       const dist = Math.hypot(toLureX, toLureY, toLureZ);
 
-      let targetSpeedFish = 1.4;
+      let targetSpeedFish = 1.25;
       let goalX = f.patrolTarget.x;
       let goalY = f.patrolTarget.y;
       let goalZ = f.patrolTarget.z;
       let wagRate = 3.2;
+      let wagAmp = 0.075 * f.bodyLen;
 
       switch (f.state) {
         case 'CRUISE': {
           f.patrolTimer -= dt;
           if (f.patrolTimer <= 0 || f.pos.distanceTo(f.patrolTarget) < 1.2) {
             f.patrolTarget.set(
-              this.lurePos.x + (Math.random() - 0.5) * 14,
-              clamp(this.lurePos.y + (Math.random() - 0.5) * 2.0, -4.4, -0.8),
-              this.lurePos.z + (Math.random() - 0.5) * 14
+              this.lurePos.x + (Math.random() - 0.5) * 16,
+              clamp(this.lurePos.y + (Math.random() - 0.5) * 2.2, -4.4, -0.85),
+              this.lurePos.z + (Math.random() - 0.5) * 16
             );
-            f.patrolTimer = 2.0 + Math.random() * 2.2;
+            f.patrolTimer = 2.2 + Math.random() * 2.5;
           }
-          // Notice wobbling/twitching crankbait in the murky haze
-          const detectRange = this.twitchTimer > 0 ? 15.5 : isReeling ? 12.0 : 8.5;
+          // Smaller auto-curious radius so players draw fish in with wobble/twitch
+          const detectRange = this.twitchTimer > 0 ? 11.5 : isReeling ? 8.2 : 5.2;
           if (!this.strikeFired && dist < detectRange) {
             f.state = 'CURIOUS';
+            f.hesitateTimer = 0.65 + Math.random() * 0.7;
           }
           break;
         }
@@ -393,30 +488,45 @@ export class LureRetrieve {
           goalX = this.lurePos.x;
           goalY = this.lurePos.y;
           goalZ = this.lurePos.z;
-          targetSpeedFish = 3.3;
-          wagRate = 6.2;
+          // Cautious approach + brief hesitation before committing to FOLLOW
+          if (dist < 4.8) {
+            targetSpeedFish = 1.05;
+            wagRate = 4.2;
+            wagAmp = 0.08 * f.bodyLen;
+            f.hesitateTimer -= dt;
+            if (f.hesitateTimer <= 0) {
+              f.state = 'FOLLOW';
+              f.followTime = 0;
+            }
+          } else {
+            targetSpeedFish = 2.7;
+            wagRate = 5.4;
+            wagAmp = 0.095 * f.bodyLen;
+          }
           if (bestStatus === 'NONE') bestStatus = 'CURIOUS';
-          if (dist < 3.6) {
-            f.state = 'FOLLOW';
-            f.followTime = 0;
-          } else if (dist > 18) {
+          if (dist > 14.5) {
             f.state = 'CRUISE';
           }
           break;
         }
 
         case 'FOLLOW': {
-          // Shadow right behind the lure matching speed
-          goalX = this.lurePos.x - this.retrieveDir.x * 1.45;
+          goalX = this.lurePos.x - this.retrieveDir.x * 1.9;
           goalY = this.lurePos.y - 0.1;
-          goalZ = this.lurePos.z - this.retrieveDir.z * 1.45;
-          targetSpeedFish = Math.max(2.0, this.lureSpeed * 1.05);
-          wagRate = 8.4;
+          goalZ = this.lurePos.z - this.retrieveDir.z * 1.9;
+          targetSpeedFish = Math.max(1.6, this.lureSpeed * 1.02);
+          wagRate = 7.4;
+          wagAmp = 0.115 * f.bodyLen;
           f.followTime += dt;
           if (bestStatus !== 'STRIKE') bestStatus = 'FOLLOW';
 
-          if (!this.strikeFired && (f.followTime > 2.2 || (this.twitchTimer > 0 && dist < 5.0))) {
+          // Reward twitch OR intentional pause; late fallback after long close follow
+          const triggeredByTwitch = this.twitchTimer > 0 && dist < 5.5;
+          const triggeredByPause = justPaused && f.followTime > 0.7 && dist < 5.2;
+          if (!this.strikeFired && (triggeredByTwitch || triggeredByPause || f.followTime > 4.2)) {
             f.state = 'STRIKE';
+          } else if (dist > 12.5) {
+            f.state = 'CRUISE';
           }
           break;
         }
@@ -425,8 +535,9 @@ export class LureRetrieve {
           goalX = this.lurePos.x;
           goalY = this.lurePos.y;
           goalZ = this.lurePos.z;
-          targetSpeedFish = 9.2;
-          wagRate = 18.0;
+          targetSpeedFish = 9.0;
+          wagRate = 16.5;
+          wagAmp = 0.16 * f.bodyLen;
           bestStatus = 'STRIKE';
 
           if (!this.strikeFired && dist < 0.95) {
@@ -443,19 +554,23 @@ export class LureRetrieve {
       const gz = goalZ - f.pos.z;
       const gDist = Math.max(0.01, Math.hypot(gx, gy, gz));
       const desiredYaw = Math.atan2(gx, gz);
-      f.yaw = lerpAngle(f.yaw, desiredYaw, Math.min(1, dt * (f.state === 'STRIKE' ? 14 : 5.5)));
-      f.speed += (targetSpeedFish - f.speed) * Math.min(1, dt * 6);
+      f.yaw = lerpAngle(f.yaw, desiredYaw, Math.min(1, dt * (f.state === 'STRIKE' ? 14 : 4.8)));
+      f.speed += (targetSpeedFish - f.speed) * Math.min(1, dt * 5.5);
 
       f.pos.x += Math.sin(f.yaw) * f.speed * dt;
       f.pos.z += Math.cos(f.yaw) * f.speed * dt;
-      f.pos.y += (gy / gDist) * Math.min(f.speed * 0.65, 2.8) * dt;
+      f.pos.y += (gy / gDist) * Math.min(f.speed * 0.6, 2.5) * dt;
 
       const fBedY = this.world.getTerrainHeight(f.pos.x, f.pos.z);
-      f.pos.y = clamp(f.pos.y, Math.min(-0.85, fBedY + 0.55), -0.58);
+      f.pos.y = clamp(f.pos.y, Math.min(-0.85, fBedY + 0.55), -0.62);
 
+      // Keep fish upright & smoothly pitched along swim vector
+      f.root.rotation.order = 'YXZ';
       f.root.rotation.y = f.yaw;
+      f.root.rotation.x = clamp(-gy / gDist * 0.35, -0.32, 0.32);
+
       f.wagPhase += dt * wagRate;
-      f.tailPivot.rotation.y = Math.sin(f.wagPhase) * (f.state === 'STRIKE' ? 0.52 : 0.34);
+      this.applySpineFlex(f, wagAmp);
     }
 
     this.followStatus = bestStatus;

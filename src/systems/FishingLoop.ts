@@ -12,7 +12,7 @@ import {
 import type { GearConfig } from '../data/gearData';
 import type { LakeWorld } from '../world/LakeWorld';
 import type { PlayerController } from '../world/PlayerController';
-import { LureRetrieve, type ChaseStatus } from './LureRetrieve';
+import { LureRetrieve, type ChaseStatus, type LureAction } from './LureRetrieve';
 
 export type RetrieveCamMode = 'SEGA_LURE' | 'SURFACE';
 
@@ -38,6 +38,8 @@ export interface FishingHudSnapshot {
   speciesName: string;
   fishLateralDir: number; // -1 left run, +1 right run, 0 neutral
   bobberDepthFt: number;
+  lureDepthFt: number;
+  lureAction: LureAction;
 }
 
 export interface FishingLoopCallbacks {
@@ -185,7 +187,7 @@ export class FishingLoop {
     this.breachSprite.visible = false;
     scene.add(this.breachSprite);
 
-    this.lureRetrieve = new LureRetrieve(scene, world, (species) => {
+    this.lureRetrieve = new LureRetrieve(scene, world, this.swimTextures, (species) => {
       this.handleUnderwaterStrike(species);
     });
   }
@@ -287,6 +289,8 @@ export class FishingLoop {
       speciesName: this.isRevealed && this.currentSpecies ? this.currentSpecies.name : 'Mystery Fish',
       fishLateralDir: this.fishLateralDir,
       bobberDepthFt: this.bobberDepthFt,
+      lureDepthFt: this.state === 'RETRIEVING' ? this.lureRetrieve.getLureDepthFt() : 0,
+      lureAction: this.state === 'RETRIEVING' ? this.lureRetrieve.getLureAction() : 'PAUSED',
     };
   }
 

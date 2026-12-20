@@ -27,6 +27,7 @@ export class ShopHud {
   private readonly gearList: HTMLDivElement;
   private readonly baitList: HTMLDivElement;
 
+  private readonly lureTelemetry: HTMLDivElement;
   private readonly chaseCallout: HTMLDivElement;
   private readonly hookSetFlash: HTMLDivElement;
 
@@ -107,7 +108,11 @@ export class ShopHud {
       this.callbacks.onToggleCamMode();
     });
 
-    // Arcade underwater chase badge & big HOOK SET! flash
+    // Underwater live lure depth & action telemetry + chase badge & HOOK SET! flash
+    this.lureTelemetry = document.createElement('div');
+    this.lureTelemetry.className = 'lure-telemetry';
+    this.lureTelemetry.textContent = 'LURE DEPTH: 0.0 ft • SINKING';
+
     this.chaseCallout = document.createElement('div');
     this.chaseCallout.className = 'chase-callout';
     this.chaseCallout.textContent = 'FISH FOLLOWING!';
@@ -181,6 +186,7 @@ export class ShopHud {
 
     container.appendChild(topLeft);
     container.appendChild(topRight);
+    container.appendChild(this.lureTelemetry);
     container.appendChild(this.chaseCallout);
     container.appendChild(this.hookSetFlash);
     container.appendChild(this.fightHud);
@@ -284,6 +290,13 @@ export class ShopHud {
     this.camToggleBtn.textContent =
       snap.camMode === 'SEGA_LURE' ? 'Sega Lure Cam [V]' : 'Surface Cam [V]';
     this.camToggleBtn.classList.toggle('active', snap.camMode === 'SEGA_LURE');
+
+    // Live underwater crankbait depth & action readout
+    const showLure = snap.state === 'RETRIEVING' && snap.camMode === 'SEGA_LURE';
+    this.lureTelemetry.classList.toggle('visible', showLure);
+    if (showLure) {
+      this.lureTelemetry.textContent = `LURE DEPTH: ${snap.lureDepthFt.toFixed(1)} ft • ${snap.lureAction}`;
+    }
 
     // Underwater chase callout
     const showChase =
