@@ -6,10 +6,13 @@ import {
   BAIT_MAP,
   computeEffectiveGear,
   GEAR_MAP,
+  VESSEL_MAP,
   type GearConfig,
   type GearTierId,
+  type VesselId,
 } from './data/gearData';
 import { FishingLoop } from './systems/FishingLoop';
+import { MarketplaceModal } from './ui/MarketplaceModal';
 import { ShopHud } from './ui/ShopHud';
 import { TrophyCard } from './ui/TrophyCard';
 import { LakeWorld } from './world/LakeWorld';
@@ -38,6 +41,8 @@ function boot(): void {
   let effectiveGear: GearConfig = computeEffectiveGear(ownedGear);
   const ownedBaits = new Set<BaitId>(['worm']);
   let activeBait: BaitId = 'worm';
+  const ownedVessels = new Set<VesselId>(['kayak']);
+  let activeVessel: VesselId = 'kayak';
   let livewell: CaughtFishRecord[] = [];
   const personalBests = new Map<FishSpeciesId, number>();
 
@@ -46,7 +51,7 @@ function boot(): void {
   const player = new PlayerController(scene, camera, world);
 
   const trophyCard = new TrophyCard(uiRoot);
-  const shopHud = new ShopHud(uiRoot, {
+  const marketplace = new MarketplaceModal(uiRoot, {
     onBuyGear: (gearId) => {
       if (ownedGear.has(gearId)) return;
       const item = GEAR_MAP[gearId];
@@ -71,6 +76,26 @@ function boot(): void {
       }
       activeBait = baitId;
       syncEconomy();
+    },
+    onBuyOrEquipVessel: (vesselId) => {
+      const item = VESSEL_MAP[vesselId];
+      if (!ownedVessels.has(vesselId)) {
+        if (cash < item.cost) return;
+        cash -= item.cost;
+        ownedVessels.add(vesselId);
+        soundFx.playCash();
+        shopHud.showToast(`Purchased ${item.name}! Press [F] at dock to launch.`);
+      } else {
+        shopHud.showToast(`Selected ${item.name}.`);
+      }
+      activeVessel = vesselId;
+      syncEconomy();
+    },
+  });
+
+  const shopHud = new ShopHud(uiRoot, {
+    onOpenMarketplace: () => {
+      marketplace.toggle();
     },
     onSellLivewell: () => {
       if (livewell.length === 0) return;
@@ -124,17 +149,18 @@ function boot(): void {
   });
 
   function syncEconomy(): void {
-    const vesselLabel = player.mode === 'KAYAK' ? 'Kayak' : 'On Foot';
+    const vesselLabel =
+      player.mode === 'KAYAK' ? VESSEL_MAP[activeVessel].shortLabel : 'On Foot';
     const livewellValue = livewell.reduce((acc, r) => acc + r.value, 0);
-    shopHud.updateEconomy(
+    shopHud.updateEconomy(cash, vesselLabel, livewell.length, livewellValue);
+    marketplace.update({
       cash,
-      vesselLabel,
       ownedGear,
       ownedBaits,
       activeBait,
-      livewell.length,
-      livewellValue
-    );
+      ownedVessels,
+      activeVessel,
+    });
   }
 
   function updatePrompt(): void {
@@ -165,7 +191,7 @@ function boot(): void {
           const dockHint = player.canDockKayak() ? ' • [F] Dock' : '';
           shopHud.setPrompt(`[W/S] Paddle • [A/D] Turn • [Space] Hold to Cast${dockHint}`);
         } else {
-          const boardHint = player.canBoardKayak() ? ' • [F] Board Kayak' : '';
+          const boardHint = player.canBoardKayak() ? ` • [F] Board ${VESSEL_MAP[activeVessel].shortLabel}` : '';
           shopHud.setPrompt(`[WASD] Walk • [Q/E] Orbit • [Space] Hold to Cast${boardHint}`);
         }
       }
@@ -175,7 +201,10 @@ function boot(): void {
   // Input handlers
   window.addEventListener('keydown', (e) => {
     if (e.repeat) return;
-    if (trophyCard.isOpen) return;
+    if (trophyCard.isOpen || marketplace.isOpen) {
+      if (e.code === 'Escape' && marketplace.isOpen) marketplace.hide();
+      return;
+    }
 
     if (e.code === 'Space') {
       e.preventDefault();
@@ -194,7 +223,7 @@ function boot(): void {
         soundFx.playSplash(0.75);
         shopHud.showToast(
           player.mode === 'KAYAK'
-            ? 'Kayak launched! Paddle north for Drop-Off & Deep Basin.'
+            ? `${VESSEL_MAP[activeVessel].shortLabel} launched! Head north for Drop-Off & Deep Basin.`
             : 'Docked safely.'
         );
         syncEconomy();
@@ -209,7 +238,7 @@ function boot(): void {
   });
 
   renderer.domElement.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 || trophyCard.isOpen) return;
+    if (e.button !== 0 || trophyCard.isOpen || marketplace.isOpen) return;
     fishing.onActionDown();
   });
 
@@ -238,14 +267,13 @@ function boot(): void {
     world.update(dt);
     player.update(
       dt,
-      fishing.isMovementLocked() || trophyCard.isOpen,
+      fishing.isMovementLocked() || trophyCard.isOpen || marketplace.isOpen,
       fishing.getFocusPoint(),
       fishing.getUnderwaterCamera()
     );
     fishing.update(dt);
     world.setUnderwaterAtmosphere(fishing.isUnderwaterCamActive(), camera.position, dt);
 
-    // Update live depth pill when paddling the kayak
     if (player.mode === 'KAYAK') {
       const d = world.getWaterDepthFt(player.position.x, player.position.z);
       shopHud.updateDepthReadout(true, d, world.getZoneLabel(d));

@@ -1,15 +1,8 @@
-import type { BaitId } from '../data/fishData';
-import {
-  BAIT_ITEMS,
-  GEAR_TIERS,
-  type GearConfig,
-  type GearTierId,
-} from '../data/gearData';
+import type { GearConfig } from '../data/gearData';
 import type { FishingHudSnapshot } from '../systems/FishingLoop';
 
 export interface ShopHudCallbacks {
-  onBuyGear: (gearId: GearTierId) => void;
-  onBuyOrEquipBait: (baitId: BaitId) => void;
+  onOpenMarketplace: () => void;
   onSellLivewell: () => void;
   onToggleMute: () => boolean;
   onToggleCamMode: () => void;
@@ -23,9 +16,6 @@ export class ShopHud {
   private readonly shopToggleBtn: HTMLButtonElement;
   private readonly camToggleBtn: HTMLButtonElement;
   private readonly muteBtn: HTMLButtonElement;
-  private readonly shopPanel: HTMLDivElement;
-  private readonly gearList: HTMLDivElement;
-  private readonly baitList: HTMLDivElement;
 
   private readonly lureTelemetry: HTMLDivElement;
   private readonly chaseCallout: HTMLDivElement;
@@ -48,7 +38,6 @@ export class ShopHud {
 
   private readonly callbacks: ShopHudCallbacks;
   private toastTimer: number | null = null;
-  private shopOpen = false;
 
   constructor(container: HTMLElement, callbacks: ShopHudCallbacks) {
     this.callbacks = callbacks;
@@ -62,19 +51,9 @@ export class ShopHud {
         <span class="hud-pill hud-cash">$<span data-field="cash">0</span></span>
         <span class="hud-pill hud-gear" data-field="vessel">On Foot</span>
         <button type="button" class="aw-btn aw-btn-emerald" data-action="sell-livewell" style="display:none;padding:4px 9px;">Sell Livewell</button>
-        <button type="button" class="aw-btn aw-btn-gold" data-action="shop-toggle" style="padding:4px 10px;">Bait Shop</button>
+        <button type="button" class="aw-btn aw-btn-gold" data-action="shop-toggle" style="padding:4px 10px;">Marketplace</button>
         <button type="button" class="aw-btn cam-pill" data-action="cam-toggle" style="padding:4px 9px;" title="Toggle Retrieve Camera [V]">Sega Lure Cam [V]</button>
         <button type="button" class="aw-btn" data-action="mute" style="padding:4px 8px;" title="Toggle Audio">🔊</button>
-      </div>
-      <div class="shop-panel">
-        <div class="shop-header">
-          <span class="shop-title">Bait & Tackle Shop</span>
-          <button type="button" class="aw-btn" data-action="shop-close" style="padding:3px 7px;">✕</button>
-        </div>
-        <div class="shop-section-label">Rods & Reels</div>
-        <div data-field="gear-list" class="shop-list"></div>
-        <div class="shop-section-label">Baits</div>
-        <div data-field="bait-list" class="shop-list"></div>
       </div>
     `;
     topLeft.addEventListener('pointerdown', (e) => e.stopPropagation());
@@ -85,17 +64,9 @@ export class ShopHud {
     this.shopToggleBtn = topLeft.querySelector('[data-action="shop-toggle"]')!;
     this.camToggleBtn = topLeft.querySelector('[data-action="cam-toggle"]')!;
     this.muteBtn = topLeft.querySelector('[data-action="mute"]')!;
-    this.shopPanel = topLeft.querySelector('.shop-panel')!;
-    this.gearList = topLeft.querySelector('[data-field="gear-list"]')!;
-    this.baitList = topLeft.querySelector('[data-field="bait-list"]')!;
 
     this.shopToggleBtn.addEventListener('click', () => {
-      this.shopOpen = !this.shopOpen;
-      this.shopPanel.classList.toggle('open', this.shopOpen);
-    });
-    topLeft.querySelector('[data-action="shop-close"]')!.addEventListener('click', () => {
-      this.shopOpen = false;
-      this.shopPanel.classList.remove('open');
+      this.callbacks.onOpenMarketplace();
     });
     this.livewellSellBtn.addEventListener('click', () => {
       this.callbacks.onSellLivewell();
@@ -193,16 +164,9 @@ export class ShopHud {
     container.appendChild(bottom);
   }
 
-  public isShopOpen(): boolean {
-    return this.shopOpen;
-  }
-
   public updateEconomy(
     cash: number,
     vesselLabel: string,
-    ownedGear: Set<GearTierId>,
-    ownedBaits: Set<BaitId>,
-    activeBait: BaitId,
     livewellCount: number,
     livewellValue: number
   ): void {
@@ -214,67 +178,6 @@ export class ShopHud {
       this.livewellSellBtn.textContent = `Sell ${livewellCount} (+$${livewellValue})`;
     } else {
       this.livewellSellBtn.style.display = 'none';
-    }
-
-    // Rods & Reels
-    this.gearList.innerHTML = '';
-    for (const tier of GEAR_TIERS) {
-      const isOwned = ownedGear.has(tier.id);
-      const canAfford = cash >= tier.cost;
-      const item = document.createElement('div');
-      item.className = `shop-item${isOwned ? ' owned' : ''}`;
-      item.innerHTML = `
-        <div class="shop-item-row">
-          <span class="shop-item-name">${tier.name}</span>
-          <span class="shop-item-badge">${tier.badgeText}</span>
-        </div>
-        <div class="shop-item-desc">${tier.description}</div>
-        <div class="shop-item-row" style="margin-top:3px;">
-          ${
-            isOwned
-              ? `<span class="shop-owned-tag">✓ Owned</span>`
-              : `<button type="button" class="aw-btn aw-btn-gold" ${canAfford ? '' : 'disabled'} style="width:100%;padding:5px 8px;">Buy — $${tier.cost}</button>`
-          }
-        </div>
-      `;
-      if (!isOwned) {
-        item.querySelector('button')?.addEventListener('click', () => {
-          this.callbacks.onBuyGear(tier.id);
-        });
-      }
-      this.gearList.appendChild(item);
-    }
-
-    // Baits
-    this.baitList.innerHTML = '';
-    for (const bait of BAIT_ITEMS) {
-      const isOwned = ownedBaits.has(bait.id);
-      const isEquipped = activeBait === bait.id;
-      const canAfford = cash >= bait.cost;
-      const item = document.createElement('div');
-      item.className = `shop-item${isEquipped ? ' owned' : ''}`;
-      item.innerHTML = `
-        <div class="shop-item-row">
-          <span class="shop-item-name">${bait.name}</span>
-          <span class="shop-item-badge">${bait.badgeText}</span>
-        </div>
-        <div class="shop-item-desc">${bait.description}</div>
-        <div class="shop-item-row" style="margin-top:3px;">
-          ${
-            isEquipped
-              ? `<span class="shop-owned-tag">✓ Equipped</span>`
-              : isOwned
-                ? `<button type="button" class="aw-btn" style="width:100%;padding:5px 8px;">Equip</button>`
-                : `<button type="button" class="aw-btn aw-btn-gold" ${canAfford ? '' : 'disabled'} style="width:100%;padding:5px 8px;">Buy — $${bait.cost}</button>`
-          }
-        </div>
-      `;
-      if (!isEquipped) {
-        item.querySelector('button')?.addEventListener('click', () => {
-          this.callbacks.onBuyOrEquipBait(bait.id);
-        });
-      }
-      this.baitList.appendChild(item);
     }
   }
 
