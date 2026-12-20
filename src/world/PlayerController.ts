@@ -16,16 +16,18 @@ export type PlayerMode = 'WALK' | 'KAYAK';
 
 export type CharacterModelId = 'boy';
 export const CHARACTER_MODELS: Record<CharacterModelId, string> = {
-  boy: 'assets/models/characters/boy_hoodie.glb',
+  boy: 'assets/models/characters/boy_hoodie_rigged.glb',
 };
 
 const FISHING_ROD_MODEL_URL = 'assets/models/gear/fishing_rod.glb';
 const HARBOR_PATROL_MODEL_URL = 'assets/models/boats/rusty_harbor_patrol.glb';
 
+// Tuned from Blender sitting_idle bounds (hips sit at y≈0.53 above feet):
+// kayak seat pad top ≈ 0.45 -> -0.08; jon_boat cushion top ≈ 0.60 -> +0.07; harbor_patrol deck standing ≈ +0.58.
 const VESSEL_SEAT_Y: Record<VesselId, number> = {
-  kayak: -0.44,
-  jon_boat: -0.26,
-  harbor_patrol: 0.22,
+  kayak: -0.08,
+  jon_boat: 0.07,
+  harbor_patrol: 0.58,
 };
 
 const VESSEL_SEAT_Z: Record<VesselId, number> = {
@@ -35,6 +37,8 @@ const VESSEL_SEAT_Z: Record<VesselId, number> = {
 };
 
 const GLB_ROD_LEN = 2.15;
+
+type AnimClipName = 'fishing_idle' | 'fishing_cast' | 'walk' | 'sitting_idle' | 'paddling';
 
 function createWakeRibbonTexture(): THREE.CanvasTexture {
   const c = document.createElement('canvas');
@@ -125,9 +129,19 @@ export class PlayerController {
   private boatRig: ProceduralBoatRig;
   private harborPatrolRig: ProceduralBoatRig | null = null;
 
-  // Optional loaded GLB angler & rod overlays (procedural rig serves as instant fallback)
+  // Optional loaded GLB angler, AnimationMixer & bone-attached rod (procedural rig serves as instant fallback)
   private glbAnglerGroup: THREE.Group | null = null;
+  private glbAnglerModel: THREE.Object3D | null = null;
+  private mixer: THREE.AnimationMixer | null = null;
+  private animActions = new Map<AnimClipName, THREE.AnimationAction>();
+  private currentAnim: AnimClipName | null = null;
+  private isCastAnimPlaying = false;
+  private rightHandBone: THREE.Bone | null = null;
+  private handRodMount: THREE.Group | null = null;
+  private rodMountedOnBone = false;
+
   private glbRodGroup: THREE.Group | null = null;
+  private glbRodTipMarker: THREE.Object3D | null = null;
   private glbRodBaseQuat = new THREE.Quaternion();
   private readonly glbRodFlexEuler = new THREE.Euler();
   private readonly glbRodFlexQuat = new THREE.Quaternion();
@@ -212,12 +226,18 @@ export class PlayerController {
 
       const wrapper = new THREE.Group();
       model.position.set(-center.x, -box.min.y, -center.z);
-      // Orient facing -Z (toward the lake)
+      // Orient facing -Z (toward the lake; Mixamo export faces +Z in Three.js Y-up)
       model.rotation.y = Math.PI;
       model.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
           obj.castShadow = true;
           obj.receiveShadow = true;
+          if (obj instanceof THREE.SkinnedMesh) {
+            obj.frustumCulled = false;
+          }
+        }
+        if (obj instanceof THREE.Bone && /RightHand$/i.test(obj.name) && !this.rightHandBone) {
+          this.rightHandBone = obj;
         }
       });
 
@@ -236,9 +256,109 @@ export class PlayerController {
       }
 
       this.glbAnglerGroup = wrapper;
+      this.glbAnglerModel = model;
       this.anglerGroup.add(wrapper);
+
+      // Set up AnimationMixer with all 5 Mixamo clips
+      if (gltf.animations && gltf.animations.length > 0) {
+        const mixer = new THREE.AnimationMixer(model);
+        for (const clip of gltf.animations) {
+          const name = clip.name as AnimClipName;
+          const action = mixer.clipAction(clip);
+          if (name === 'fishing_cast') {
+            action.setLoop(THREE.LoopOnce, 1);
+            action.clampWhenFinished = false;
+            action.timeScale = 2.1;
+          } else {
+            action.setLoop(THREE.LoopRepeat, Infinity);
+          }
+          this.animActions.set(name, action);
+        }
+
+        mixer.addEventListener('finished', (e) => {
+          const castAction = this.animActions.get('fishing_cast');
+          if (e.action === castAction) {
+            this.isCastAnimPlaying = false;
+            const fallbackClip: AnimClipName =
+              this.mode === 'KAYAK' && this.activeVesselId !== 'harbor_patrol'
+                ? 'sitting_idle'
+                : 'fishing_idle';
+            this.fadeToAnim(fallbackClip, 0.22);
+          }
+        });
+
+        this.mixer = mixer;
+        this.fadeToAnim('fishing_idle', 0);
+        mixer.update(0);
+      }
+
+      if (this.rightHandBone) {
+        this.handRodMount = new THREE.Group();
+        this.rightHandBone.add(this.handRodMount);
+      }
+
+      this.attachRodToBestParent();
     } catch {
       // Keep procedural angler rig as graceful fallback
+    }
+  }
+
+  private fadeToAnim(name: AnimClipName, duration = 0.2): void {
+    const next = this.animActions.get(name);
+    if (!next || this.currentAnim === name) return;
+
+    const prev = this.currentAnim ? this.animActions.get(this.currentAnim) : null;
+    next.reset();
+    next.setEffectiveWeight(1);
+    if (prev && duration > 0) {
+      prev.fadeOut(duration);
+      next.fadeIn(duration);
+    } else if (prev) {
+      prev.stop();
+    }
+    next.play();
+    this.currentAnim = name;
+  }
+
+  private attachRodToBestParent(): void {
+    if (!this.glbRodGroup) return;
+
+    if (this.handRodMount && this.rightHandBone && this.glbAnglerModel) {
+      // Orient the mount once in fishing_idle pose so the flipped (-X) rod tip
+      // points forward (-Z in anglerGroup space) and ~38° upward over the water.
+      this.anglerGroup.updateMatrixWorld(true);
+      const boneWorldQuat = this.rightHandBone.getWorldQuaternion(new THREE.Quaternion());
+      const boneWorldScale = this.rightHandBone.getWorldScale(new THREE.Vector3());
+      const anglerWorldQuat = this.anglerGroup.getWorldQuaternion(new THREE.Quaternion());
+
+      const desiredDir = new THREE.Vector3(0.04, 0.62, -0.78)
+        .normalize()
+        .applyQuaternion(anglerWorldQuat);
+      const targetWorldQuat = new THREE.Quaternion().setFromUnitVectors(
+        new THREE.Vector3(-1, 0, 0),
+        desiredDir
+      );
+      const localMountQuat = boneWorldQuat.clone().invert().multiply(targetWorldQuat);
+
+      this.handRodMount.quaternion.copy(localMountQuat);
+      this.handRodMount.scale.set(
+        1 / Math.max(0.001, boneWorldScale.x),
+        1 / Math.max(0.001, boneWorldScale.y),
+        1 / Math.max(0.001, boneWorldScale.z)
+      );
+
+      this.glbRodBaseQuat.identity();
+      this.glbRodGroup.quaternion.identity();
+      this.glbRodGroup.position.set(0, 0, 0);
+      this.handRodMount.add(this.glbRodGroup);
+      this.rodMountedOnBone = true;
+    } else {
+      const rodAxis = new THREE.Vector3(0.04, 0.58, -0.81).normalize();
+      this.glbRodBaseQuat.setFromUnitVectors(new THREE.Vector3(-1, 0, 0), rodAxis);
+      this.glbRodGroup.quaternion.copy(this.glbRodBaseQuat);
+      this.glbRodGroup.position.set(0, 0, 0);
+      this.anglerRig.rodPivot.add(this.glbRodGroup);
+      this.rodMountedOnBone = false;
     }
   }
 
@@ -270,11 +390,9 @@ export class PlayerController {
       const holder = new THREE.Group();
       holder.add(orient);
 
-      // Align handle->tip (-X) along forward-upward cast vector (~36 deg above horizontal toward -Z)
-      const rodAxis = new THREE.Vector3(0.04, 0.58, -0.81).normalize();
-      this.glbRodBaseQuat.setFromUnitVectors(new THREE.Vector3(-1, 0, 0), rodAxis);
-      holder.quaternion.copy(this.glbRodBaseQuat);
-      holder.position.set(0, 0, 0);
+      const tipMarker = new THREE.Object3D();
+      tipMarker.position.set(-GLB_ROD_LEN, 0, 0);
+      holder.add(tipMarker);
 
       // Hide procedural rod meshes inside rodPivot
       for (const child of this.anglerRig.rodPivot.children) {
@@ -282,7 +400,8 @@ export class PlayerController {
       }
 
       this.glbRodGroup = holder;
-      this.anglerRig.rodPivot.add(holder);
+      this.glbRodTipMarker = tipMarker;
+      this.attachRodToBestParent();
     } catch {
       // Keep procedural flexing rod as graceful fallback
     }
@@ -441,11 +560,22 @@ export class PlayerController {
   }
 
   public setCastPose(charge01: number, releasePulse01: number): void {
+    const nextRelease = clamp(releasePulse01, 0, 1);
+    if (nextRelease > 0.65 && this.castRelease <= 0.65 && this.animActions.has('fishing_cast')) {
+      this.isCastAnimPlaying = true;
+      this.fadeToAnim('fishing_cast', 0.14);
+    }
     this.castCharge = clamp(charge01, 0, 1);
-    this.castRelease = clamp(releasePulse01, 0, 1);
+    this.castRelease = nextRelease;
   }
 
   public getRodTipWorldPosition(out = new THREE.Vector3()): THREE.Vector3 {
+    if (this.glbRodGroup && this.glbRodTipMarker && this.glbRodGroup.visible) {
+      this.anglerGroup.updateMatrixWorld(true);
+      this.glbRodTipMarker.getWorldPosition(out);
+      out.y -= this.rodBend * 0.55;
+      return out;
+    }
     out.copy(this.anglerRig.rodTipLocal);
     return this.anglerRig.rodPivot.localToWorld(out);
   }
@@ -539,6 +669,10 @@ export class PlayerController {
       this.updateKayak(dt, movementLocked);
     }
 
+    if (this.mixer) {
+      this.mixer.update(dt);
+    }
+
     updateRodFlex(this.anglerRig, this.rodBend, this.rodLateral, this.rodShake, this.elapsed);
 
     if (this.glbRodGroup) {
@@ -551,12 +685,14 @@ export class PlayerController {
       this.glbRodFlexQuat.setFromEuler(this.glbRodFlexEuler);
       this.glbRodGroup.quaternion.copy(this.glbRodBaseQuat).multiply(this.glbRodFlexQuat);
 
-      // Sync fishing line anchor directly to the flipped (-X) rod tip
-      this.anglerRig.rodTipLocal
-        .set(-GLB_ROD_LEN, 0, 0)
-        .applyQuaternion(this.glbRodGroup.quaternion)
-        .add(this.glbRodGroup.position);
-      this.anglerRig.rodTipLocal.y -= this.rodBend * 0.55;
+      if (!this.rodMountedOnBone) {
+        // Sync local fallback fishing line anchor directly to the flipped (-X) rod tip
+        this.anglerRig.rodTipLocal
+          .set(-GLB_ROD_LEN, 0, 0)
+          .applyQuaternion(this.glbRodGroup.quaternion)
+          .add(this.glbRodGroup.position);
+        this.anglerRig.rodTipLocal.y -= this.rodBend * 0.55;
+      }
     }
 
     this.updateCamera(dt, focusPoint, externalCam);
@@ -632,12 +768,24 @@ export class PlayerController {
     this.anglerRig.bodyGroup.rotation.set(castPitch, 0, Math.sin(this.elapsed * 1.3) * 0.018);
 
     if (this.glbAnglerGroup) {
-      this.glbAnglerGroup.position.set(0, breath + walkBob, 0);
-      this.glbAnglerGroup.rotation.set(
-        castPitch * 0.55,
-        0,
-        isMoving ? Math.sin(this.walkPhase) * 0.04 : Math.sin(this.elapsed * 1.3) * 0.012
-      );
+      if (this.mixer) {
+        this.glbAnglerGroup.position.set(0, 0, 0);
+        this.glbAnglerGroup.rotation.set(0, 0, 0);
+        if (isMoving) {
+          this.isCastAnimPlaying = false;
+          this.fadeToAnim('walk', 0.18);
+        } else if (!this.isCastAnimPlaying) {
+          this.fadeToAnim('fishing_idle', 0.22);
+        }
+        if (this.glbRodGroup) this.glbRodGroup.visible = true;
+      } else {
+        this.glbAnglerGroup.position.set(0, breath + walkBob, 0);
+        this.glbAnglerGroup.rotation.set(
+          castPitch * 0.55,
+          0,
+          isMoving ? Math.sin(this.walkPhase) * 0.04 : Math.sin(this.elapsed * 1.3) * 0.012
+        );
+      }
     }
 
     // Natural head balance
@@ -740,12 +888,29 @@ export class PlayerController {
     this.anglerRig.bodyGroup.position.y = 0.84 + breath;
 
     if (this.glbAnglerGroup) {
-      this.glbAnglerGroup.position.set(0, breath, 0);
-      this.glbAnglerGroup.rotation.set(
-        isPaddling ? 0.08 : castPitch * 0.5,
-        isPaddling ? Math.sin(this.paddlePhase) * 0.12 : 0,
-        0
-      );
+      if (this.mixer) {
+        this.glbAnglerGroup.position.set(0, 0, 0);
+        this.glbAnglerGroup.rotation.set(0, 0, 0);
+        if (isPaddling) {
+          this.isCastAnimPlaying = false;
+          this.fadeToAnim('paddling', 0.2);
+          if (this.glbRodGroup) this.glbRodGroup.visible = false;
+        } else if (this.isCastAnimPlaying) {
+          if (this.glbRodGroup) this.glbRodGroup.visible = true;
+        } else {
+          const idleClip: AnimClipName =
+            this.activeVesselId === 'harbor_patrol' ? 'fishing_idle' : 'sitting_idle';
+          this.fadeToAnim(idleClip, 0.22);
+          if (this.glbRodGroup) this.glbRodGroup.visible = true;
+        }
+      } else {
+        this.glbAnglerGroup.position.set(0, breath, 0);
+        this.glbAnglerGroup.rotation.set(
+          isPaddling ? 0.08 : castPitch * 0.5,
+          isPaddling ? Math.sin(this.paddlePhase) * 0.12 : 0,
+          0
+        );
+      }
     }
 
     if (this.boatRig.isMotorized) {
