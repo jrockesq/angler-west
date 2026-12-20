@@ -65,6 +65,7 @@ const SPECIES_LENGTH: Record<FishSpeciesId, number> = {
 
 const HERO_MODEL_URLS: Partial<Record<FishSpeciesId, string>> = {
   rainbow_trout: 'assets/models/fish/rainbow_trout.glb',
+  lake_trout: 'assets/models/fish/lake_trout.glb',
   largemouth_bass: 'assets/models/fish/largemouth_bass.glb',
   white_sturgeon: 'assets/models/fish/white_sturgeon.glb',
 };
