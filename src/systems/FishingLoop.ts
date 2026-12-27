@@ -99,6 +99,8 @@ export class FishingLoop {
   private castProgress = 0;
   private castDuration = 0.55;
   private castDist = 12;
+  private castLaunchDelay = 0;
+  private castLaunched = false;
 
   private bobberPos = new THREE.Vector3();
   private bobberDip = 0;
@@ -284,7 +286,10 @@ export class FishingLoop {
   }
 
   public getFocusPoint(): THREE.Vector3 | null {
-    if (this.state === 'WAITING' || this.state === 'BITE' || this.state === 'CASTING') {
+    if (this.state === 'WAITING' || this.state === 'BITE') {
+      return this.tmpFocus.copy(this.bobberPos);
+    }
+    if (this.state === 'CASTING' && this.castLaunched) {
       return this.tmpFocus.copy(this.bobberPos);
     }
     if (this.state === 'RETRIEVING') {
@@ -401,6 +406,8 @@ export class FishingLoop {
     this.currentSpecies = null;
     this.currentSpecimen = null;
     this.castReleasePulse = 0;
+    this.castLaunchDelay = 0;
+    this.castLaunched = false;
     this.player.setRodBend(0, 0, 0);
     this.player.setCastPose(0, 0);
   }
@@ -424,13 +431,13 @@ export class FishingLoop {
 
     this.castProgress = 0;
     this.castDuration = clamp(0.32 + dist * 0.015, 0.34, 0.68);
-    this.bobberPos.copy(this.castStart);
-    this.bobberGroup.position.copy(this.bobberPos);
-    this.bobberGroup.visible = true;
-    this.lineMesh.visible = true;
+    // Wait for the Mixamo fishing_cast forward whip before launching bobber from the rod tip
+    this.castLaunchDelay = 0.5;
+    this.castLaunched = false;
+    this.bobberGroup.visible = false;
+    this.lineMesh.visible = false;
     this.state = 'CASTING';
     this.castReleasePulse = 1.0;
-    this.soundFx.playCast();
   }
 
   private setHook(): void {
@@ -560,6 +567,19 @@ export class FishingLoop {
       }
 
       case 'CASTING': {
+        if (!this.castLaunched) {
+          this.castLaunchDelay -= dt;
+          if (this.castLaunchDelay <= 0) {
+            this.castLaunched = true;
+            this.player.getRodTipWorldPosition(this.castStart);
+            this.bobberPos.copy(this.castStart);
+            this.bobberGroup.position.copy(this.bobberPos);
+            this.bobberGroup.visible = true;
+            this.lineMesh.visible = true;
+            this.soundFx.playCast();
+          }
+          break;
+        }
         this.castProgress += dt / this.castDuration;
         const t = Math.min(1, this.castProgress);
         const arcHeight = clamp(0.95 + this.castDist * 0.1, 1.35, 3.15);

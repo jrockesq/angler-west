@@ -142,7 +142,7 @@ export const FISH_SPECIES: FishSpeciesConfig[] = [
   },
   {
     id: 'golden_carp',
-    name: 'Golden Carp',
+    name: 'Common Carp',
     subtitle: 'Shallows & Dock Cruiser',
     description: 'Warm-water bruiser that cruises patiently along the reeds and wooden dock pilings.',
     zone: 'reeds',

@@ -9,6 +9,7 @@ const GLB_ROT_OFFSET: Partial<Record<FishSpeciesId, { z?: number }>> = {
 
 export class TrophyCard {
   private readonly backdrop: HTMLDivElement;
+  private readonly portraitWrap: HTMLDivElement;
   private readonly portraitImg: HTMLImageElement;
   private readonly recordBadge: HTMLSpanElement;
   private readonly speciesEl: HTMLDivElement;
@@ -67,22 +68,34 @@ export class TrophyCard {
       </div>
     `;
 
+    this.portraitWrap = this.backdrop.querySelector('.trophy-portrait-wrap')!;
     this.portraitImg = this.backdrop.querySelector('.trophy-portrait')!;
+    this.portraitImg.addEventListener('load', () => {
+      this.portraitImg.classList.add('loaded');
+      this.portraitWrap.classList.remove('loading');
+    });
     this.portraitImg.addEventListener('error', () => {
       if (!this.currentSpeciesId) return;
-      const cached = GLB_PORTRAIT_CACHE.get(this.currentSpeciesId);
+      const uid = this.currentRecordUid;
+      const speciesId = this.currentSpeciesId;
+      const cached = GLB_PORTRAIT_CACHE.get(speciesId);
       if (cached) {
         if (this.portraitImg.src !== cached) this.portraitImg.src = cached;
         return;
       }
-      if (this.activeFallbackSvg && this.portraitImg.src !== this.activeFallbackSvg) {
-        this.portraitImg.src = this.activeFallbackSvg;
+      // If we already tried the fallback SVG, stop retrying
+      if (this.activeFallbackSvg && this.portraitImg.src === this.activeFallbackSvg) {
+        this.portraitImg.classList.add('loaded');
+        this.portraitWrap.classList.remove('loading');
+        return;
       }
-      const uid = this.currentRecordUid;
-      const speciesId = this.currentSpeciesId;
+      // Keep the dark shimmer while rendering the real 3D GLB snapshot; only fall back to SVG on true failure
       void this.renderGlbPortrait(speciesId).then((dataUrl) => {
-        if (dataUrl && this._isOpen && this.currentRecordUid === uid) {
+        if (!this._isOpen || this.currentRecordUid !== uid) return;
+        if (dataUrl) {
           this.portraitImg.src = dataUrl;
+        } else if (this.activeFallbackSvg) {
+          this.portraitImg.src = this.activeFallbackSvg;
         }
       });
     });
@@ -299,7 +312,11 @@ export class TrophyCard {
       record.species.name,
       record.species.accentColor
     );
-    this.portraitImg.src = record.portraitSrc;
+    // Reset visual state so no prior fish or placeholder SVG flashes while loading
+    this.portraitImg.classList.remove('loaded');
+    this.portraitWrap.classList.add('loading');
+    const cachedGlb = GLB_PORTRAIT_CACHE.get(record.species.id);
+    this.portraitImg.src = cachedGlb ?? record.portraitSrc;
     this.portraitImg.alt = record.species.name;
     this.recordBadge.style.display = record.isNewRecord ? 'inline-flex' : 'none';
     this.speciesEl.textContent = record.species.name;

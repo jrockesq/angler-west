@@ -132,6 +132,7 @@ export class PlayerController {
   // Optional loaded GLB angler, AnimationMixer & bone-attached rod (procedural rig serves as instant fallback)
   private glbAnglerGroup: THREE.Group | null = null;
   private glbAnglerModel: THREE.Object3D | null = null;
+  private proceduralFallbackEnabled = false;
   private mixer: THREE.AnimationMixer | null = null;
   private animActions = new Map<AnimClipName, THREE.AnimationAction>();
   private currentAnim: AnimClipName | null = null;
@@ -208,6 +209,7 @@ export class PlayerController {
     this.kayakYaw = 0;
 
     this.anglerRig = buildAnglerModel();
+    this.setProceduralAnglerVisible(false);
     this.boatRig = buildProceduralBoat('kayak');
     this.anglerGroup = this.anglerRig.root;
     this.kayakGroup = this.boatRig.root;
@@ -223,6 +225,16 @@ export class PlayerController {
     void this.preloadCharacterModel(this.activeCharacterId);
     void this.preloadFishingRodModel();
     void this.preloadHarborPatrolModel();
+  }
+
+  private setProceduralAnglerVisible(visible: boolean): void {
+    this.anglerRig.leftHip.visible = visible;
+    this.anglerRig.rightHip.visible = visible;
+    for (const child of this.anglerRig.bodyGroup.children) {
+      if (child !== this.anglerRig.rodPivot) {
+        child.visible = visible;
+      }
+    }
   }
 
   private async preloadCharacterModel(id: CharacterModelId): Promise<void> {
@@ -260,14 +272,8 @@ export class PlayerController {
       holder.scale.setScalar(scale);
       wrapper.add(holder);
 
-      // Hide procedural body/limb meshes while keeping contactShadow and rodPivot active
-      this.anglerRig.leftHip.visible = false;
-      this.anglerRig.rightHip.visible = false;
-      for (const child of this.anglerRig.bodyGroup.children) {
-        if (child !== this.anglerRig.rodPivot) {
-          child.visible = false;
-        }
-      }
+      // Keep procedural body/limb meshes hidden while contactShadow and rodPivot remain active
+      this.setProceduralAnglerVisible(false);
 
       this.glbAnglerGroup = wrapper;
       this.glbAnglerModel = model;
@@ -313,7 +319,9 @@ export class PlayerController {
 
       this.attachRodToBestParent();
     } catch {
-      // Keep procedural angler rig as graceful fallback
+      // Only show the procedural angler rig if the rigged GLB actually fails to load
+      this.proceduralFallbackEnabled = true;
+      this.setProceduralAnglerVisible(true);
     }
   }
 
@@ -827,7 +835,7 @@ export class PlayerController {
     this.anglerRig.contactShadow.visible = true;
 
     // Articulated legs + natural knee bend (procedural fallback only)
-    if (!this.glbAnglerGroup) {
+    if (this.proceduralFallbackEnabled) {
       this.anglerRig.leftHip.visible = true;
       this.anglerRig.rightHip.visible = true;
     }
