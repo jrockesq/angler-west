@@ -14,6 +14,7 @@ import {
 import { FishingLoop } from './systems/FishingLoop';
 import { MarketplaceModal } from './ui/MarketplaceModal';
 import { ShopHud } from './ui/ShopHud';
+import { TouchControls } from './ui/TouchControls';
 import { TrophyCard } from './ui/TrophyCard';
 import { LakeWorld } from './world/LakeWorld';
 import { PlayerController } from './world/PlayerController';
@@ -164,7 +165,55 @@ function boot(): void {
     });
   }
 
+  function handleToggleVessel(): void {
+    if (fishing.state !== 'IDLE') return;
+    if (player.toggleKayak()) {
+      soundFx.unlock();
+      soundFx.playSplash(0.75);
+      shopHud.showToast(
+        player.mode === 'KAYAK'
+          ? `${VESSEL_MAP[activeVessel].shortLabel} launched! Head north for Drop-Off & Deep Basin.`
+          : 'Docked safely.'
+      );
+      syncEconomy();
+    }
+  }
+
+  const touchControls = new TouchControls(uiRoot, {
+    onStickChange: (x, y) => {
+      player.setVirtualStick(x, y);
+    },
+    onCastDown: () => {
+      fishing.onActionDown();
+    },
+    onCastUp: () => {
+      fishing.onActionUp();
+    },
+    onReelDown: () => {
+      fishing.onReelDown();
+    },
+    onReelUp: () => {
+      fishing.onReelUp();
+    },
+    onTwitch: () => {
+      if (fishing.state === 'RETRIEVING') {
+        soundFx.unlock();
+        fishing.onTwitch();
+      }
+    },
+    onToggleVessel: () => {
+      handleToggleVessel();
+    },
+  });
+
+  if (touchControls.enabled) {
+    document.body.classList.add('is-touch');
+  }
+
   function updatePrompt(): void {
+    if (touchControls.enabled) {
+      return;
+    }
     switch (fishing.state) {
       case 'CHARGING':
         shopHud.setPrompt('Release [Space] / Click to Cast');
@@ -219,16 +268,7 @@ function boot(): void {
       soundFx.unlock();
       fishing.onTwitch();
     } else if (e.code === 'KeyF' && fishing.state === 'IDLE') {
-      if (player.toggleKayak()) {
-        soundFx.unlock();
-        soundFx.playSplash(0.75);
-        shopHud.showToast(
-          player.mode === 'KAYAK'
-            ? `${VESSEL_MAP[activeVessel].shortLabel} launched! Head north for Drop-Off & Deep Basin.`
-            : 'Docked safely.'
-        );
-        syncEconomy();
-      }
+      handleToggleVessel();
     }
   });
 
@@ -240,11 +280,13 @@ function boot(): void {
 
   renderer.domElement.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || trophyCard.isOpen || marketplace.isOpen) return;
+    if (touchControls.enabled && e.pointerType === 'touch') return;
     fishing.onActionDown();
   });
 
   window.addEventListener('pointerup', (e) => {
     if (e.button !== 0) return;
+    if (touchControls.enabled && e.pointerType === 'touch') return;
     fishing.onActionUp();
   });
 
@@ -283,6 +325,13 @@ function boot(): void {
     }
 
     shopHud.updateFishingHud(fishing.getSnapshot(), effectiveGear);
+    touchControls.update(
+      fishing.state,
+      player.canBoardKayak(),
+      player.canDockKayak(),
+      VESSEL_MAP[activeVessel].shortLabel,
+      trophyCard.isOpen || marketplace.isOpen
+    );
     updatePrompt();
 
     renderer.render(scene, camera);

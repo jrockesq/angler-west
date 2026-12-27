@@ -151,15 +151,22 @@ export class PlayerController {
   public yaw = 0; // 0 = facing -Z (north out over the lake)
   public speed = 0;
 
-  // Camera orbit controls
+  // Camera orbit & touch return transition state
   private camYaw = 0;
   private camPitch = 0.28;
   private camDist = 8.4;
   private readonly currentCamPos = new THREE.Vector3(1.6, 5.2, 27.5);
   private readonly currentLookAt = new THREE.Vector3(0, 1.8, 13.0);
   private isRightDragging = false;
+  private touchOrbitPointerId: number | null = null;
   private lastDragX = 0;
   private lastDragY = 0;
+  private wasExternalCam = false;
+  private camReturnTimer = 0;
+
+  // Virtual thumbstick input (from TouchControls)
+  private virtualStickX = 0;
+  private virtualStickY = 0;
 
   // Vessel bicycle-model physics state
   private kayakPos = new THREE.Vector3();
@@ -517,10 +524,23 @@ export class PlayerController {
         this.isRightDragging = true;
         this.lastDragX = e.clientX;
         this.lastDragY = e.clientY;
+        return;
+      }
+      // Single-finger touch drag on the canvas smoothly orbits the chase camera
+      if (
+        e.pointerType === 'touch' &&
+        this.touchOrbitPointerId === null &&
+        e.target instanceof HTMLCanvasElement
+      ) {
+        this.touchOrbitPointerId = e.pointerId;
+        this.lastDragX = e.clientX;
+        this.lastDragY = e.clientY;
       }
     });
     window.addEventListener('pointermove', (e) => {
-      if (!this.isRightDragging) return;
+      const isTouchOrbit =
+        e.pointerType === 'touch' && e.pointerId === this.touchOrbitPointerId;
+      if (!this.isRightDragging && !isTouchOrbit) return;
       const dx = e.clientX - this.lastDragX;
       const dy = e.clientY - this.lastDragY;
       this.lastDragX = e.clientX;
@@ -530,6 +550,10 @@ export class PlayerController {
     });
     window.addEventListener('pointerup', (e) => {
       if (e.button === 2) this.isRightDragging = false;
+      if (e.pointerId === this.touchOrbitPointerId) this.touchOrbitPointerId = null;
+    });
+    window.addEventListener('pointercancel', (e) => {
+      if (e.pointerId === this.touchOrbitPointerId) this.touchOrbitPointerId = null;
     });
     window.addEventListener(
       'wheel',
@@ -651,11 +675,16 @@ export class PlayerController {
     return false;
   }
 
+  public setVirtualStick(x: number, y: number): void {
+    this.virtualStickX = clamp(x, -1, 1);
+    this.virtualStickY = clamp(y, -1, 1);
+  }
+
   public getSteerInput(): number {
-    let s = 0;
+    let s = this.virtualStickX;
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) s -= 1;
     if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) s += 1;
-    return s;
+    return clamp(s, -1, 1);
   }
 
   public update(
@@ -753,11 +782,14 @@ export class PlayerController {
       if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) inZ += 1;
       if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) inX -= 1;
       if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) inX += 1;
+      inX += this.virtualStickX;
+      inZ += this.virtualStickY;
     }
 
     const len = Math.hypot(inX, inZ);
-    const isMoving = len > 0.01;
+    const isMoving = len > 0.08;
     if (isMoving) {
+      const mag = Math.min(1, len);
       inX /= len;
       inZ /= len;
       const cos = Math.cos(this.camYaw);
@@ -765,7 +797,7 @@ export class PlayerController {
       const wx = inX * cos + inZ * sin;
       const wz = -inX * sin + inZ * cos;
 
-      const moveSpeed = 7.4;
+      const moveSpeed = 7.4 * mag;
       const nx = this.position.x + wx * moveSpeed * dt;
       const nz = this.position.z + wz * moveSpeed * dt;
 
@@ -875,6 +907,8 @@ export class PlayerController {
       if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) throttle -= 1;
       if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) steerIn += 1;
       if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) steerIn -= 1;
+      throttle = clamp(throttle - this.virtualStickY, -1, 1);
+      steerIn = clamp(steerIn - this.virtualStickX, -1, 1);
     }
 
     // Smooth steering angle + bicycle-model yaw rate (weighty natural arcs, NO strafing)
@@ -1079,6 +1113,8 @@ export class PlayerController {
     externalCam: { pos: THREE.Vector3; lookAt: THREE.Vector3 } | null = null
   ): void {
     if (externalCam) {
+      this.wasExternalCam = true;
+      this.camReturnTimer = 0;
       this.currentCamPos.lerp(externalCam.pos, Math.min(1, dt * 5.8));
       this.currentLookAt.lerp(externalCam.lookAt, Math.min(1, dt * 7.2));
       this.camera.position.copy(this.currentCamPos);
@@ -1086,7 +1122,26 @@ export class PlayerController {
       return;
     }
 
-    if (this.mode === 'KAYAK' && !this.isRightDragging && !this.keys.has('KeyQ') && !this.keys.has('KeyE')) {
+    // Smooth upward arc when returning from underwater lure camera back to boat/angler
+    if (this.wasExternalCam) {
+      this.wasExternalCam = false;
+      this.camReturnTimer = 0.65;
+      this.currentCamPos.y = Math.max(this.currentCamPos.y, 1.35);
+    }
+
+    let returnArcLift = 0;
+    if (this.camReturnTimer > 0) {
+      this.camReturnTimer = Math.max(0, this.camReturnTimer - dt);
+      returnArcLift = Math.sin((this.camReturnTimer / 0.65) * Math.PI) * 1.45;
+    }
+
+    if (
+      this.mode === 'KAYAK' &&
+      !this.isRightDragging &&
+      this.touchOrbitPointerId === null &&
+      !this.keys.has('KeyQ') &&
+      !this.keys.has('KeyE')
+    ) {
       if (this.speed > 1.0 && !focusPoint) {
         this.camYaw = lerpAngle(this.camYaw, this.kayakYaw, Math.min(1, dt * 2.2));
       }
@@ -1105,19 +1160,21 @@ export class PlayerController {
     const desiredX = this.position.x + backX * horiz + rightX * shoulderOffset;
     const desiredZ = this.position.z + backZ * horiz + rightZ * shoulderOffset;
     const minGroundY = Math.max(this.world.getTerrainHeight(desiredX, desiredZ) + 1.1, 1.35);
-    const desiredY = Math.max(minGroundY, this.position.y + vert);
+    const desiredY = Math.max(minGroundY, this.position.y + vert + returnArcLift);
 
     this.tmpVec.set(desiredX, desiredY, desiredZ);
     this.currentCamPos.lerp(this.tmpVec, Math.min(1, dt * 7.5));
 
-    // Keep camera arcing over the kayak & rear milk crate when returning from underwater lure cam
+    // Smooth radial clearance over the kayak & rear milk crate when returning from underwater lure cam
     if (this.mode === 'KAYAK') {
       const horizToBoat = Math.hypot(
         this.currentCamPos.x - this.position.x,
         this.currentCamPos.z - this.position.z
       );
-      if (horizToBoat < 3.8) {
-        this.currentCamPos.y = Math.max(this.currentCamPos.y, this.position.y + 2.35);
+      const clearance = clamp(1 - (horizToBoat - 2.6) / 2.8, 0, 1);
+      if (clearance > 0) {
+        const safeY = this.position.y + 2.45 * clearance + 1.35 * (1 - clearance);
+        this.currentCamPos.y = Math.max(this.currentCamPos.y, safeY);
       }
     }
 

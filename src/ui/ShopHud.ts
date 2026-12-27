@@ -33,6 +33,7 @@ export class ShopHud {
 
   private readonly chargeWrap: HTMLDivElement;
   private readonly chargeFill: HTMLDivElement;
+  private readonly chargeReadout: HTMLSpanElement;
   private readonly toastEl: HTMLDivElement;
   private readonly promptEl: HTMLDivElement;
 
@@ -143,15 +144,21 @@ export class ShopHud {
     bottom.innerHTML = `
       <div class="toast-banner"></div>
       <div class="charge-wrap">
-        <div class="charge-label">Cast Power</div>
+        <div class="charge-header">
+          <span class="charge-label">Cast Power</span>
+          <span class="charge-readout">Short Pitch</span>
+        </div>
         <div class="meter-track charge-track">
           <div class="meter-fill charge-fill"></div>
+          <div class="charge-tick" style="left:33%;"></div>
+          <div class="charge-tick" style="left:66%;"></div>
         </div>
       </div>
       <div class="control-prompt">[WASD] Walk • [Space] Hold to Cast</div>
     `;
     this.chargeWrap = bottom.querySelector('.charge-wrap')!;
     this.chargeFill = bottom.querySelector('.charge-fill')!;
+    this.chargeReadout = bottom.querySelector('.charge-readout')!;
     this.toastEl = bottom.querySelector('.toast-banner')!;
     this.promptEl = bottom.querySelector('.control-prompt')!;
 
@@ -223,7 +230,16 @@ export class ShopHud {
     const charging = snap.state === 'CHARGING';
     this.chargeWrap.classList.toggle('visible', charging);
     if (charging) {
-      this.chargeFill.style.width = `${Math.round(snap.chargePower * 100)}%`;
+      const pct = Math.round(snap.chargePower * 100);
+      this.chargeFill.style.width = `${pct}%`;
+      const estDistFt = Math.round((7.0 + snap.chargePower * (gear.maxCastDist - 7.0)) * 2.1);
+      const zone =
+        snap.chargePower < 0.34
+          ? 'Short Pitch'
+          : snap.chargePower < 0.67
+            ? 'Mid Cast'
+            : 'Deep Cast';
+      this.chargeReadout.textContent = `${zone} • ~${estDistFt} ft`;
     }
 
     // Fight HUD

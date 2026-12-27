@@ -98,6 +98,7 @@ export class FishingLoop {
   private castTarget = new THREE.Vector3();
   private castProgress = 0;
   private castDuration = 0.55;
+  private castDist = 12;
 
   private bobberPos = new THREE.Vector3();
   private bobberDip = 0;
@@ -358,6 +359,24 @@ export class FishingLoop {
     }
   }
 
+  /** Dedicated REEL button input (mobile touch): reels/sets hook without charging a cast in IDLE. */
+  public onReelDown(): void {
+    this.soundFx.unlock();
+    if (this.state === 'BITE') {
+      this.isHoldingCastOrReel = true;
+      this.setHook();
+      return;
+    }
+    if (this.state === 'RETRIEVING' || this.state === 'FIGHTING') {
+      this.isHoldingCastOrReel = true;
+    }
+  }
+
+  public onReelUp(): void {
+    this.isHoldingCastOrReel = false;
+    this.lastActionUpTime = this.elapsed;
+  }
+
   private clearBreachHero(): void {
     if (!this.breachHero) return;
     this.scene.remove(this.breachHero.root);
@@ -388,10 +407,14 @@ export class FishingLoop {
 
   private releaseCast(): void {
     const gear = this.callbacks.getGear();
-    const aim = this.player.getAimDirection(this.tmpFwd);
+    const aim =
+      this.player.mode === 'KAYAK'
+        ? this.player.getForwardDirection(this.tmpFwd)
+        : this.player.getAimDirection(this.tmpFwd);
     this.player.faceDirection(aim.x, aim.z);
 
-    const dist = 7.5 + this.chargePower * (gear.maxCastDist - 7.5);
+    const dist = 7.0 + this.chargePower * (gear.maxCastDist - 7.0);
+    this.castDist = dist;
     this.player.getRodTipWorldPosition(this.castStart);
     this.castTarget.set(
       this.player.position.x + aim.x * dist,
@@ -400,7 +423,7 @@ export class FishingLoop {
     );
 
     this.castProgress = 0;
-    this.castDuration = clamp(dist / 32, 0.36, 0.72);
+    this.castDuration = clamp(0.32 + dist * 0.015, 0.34, 0.68);
     this.bobberPos.copy(this.castStart);
     this.bobberGroup.position.copy(this.bobberPos);
     this.bobberGroup.visible = true;
@@ -539,8 +562,13 @@ export class FishingLoop {
       case 'CASTING': {
         this.castProgress += dt / this.castDuration;
         const t = Math.min(1, this.castProgress);
-        this.bobberPos.lerpVectors(this.castStart, this.castTarget, t);
-        this.bobberPos.y += Math.sin(t * Math.PI) * 5.2;
+        const arcHeight = clamp(0.95 + this.castDist * 0.1, 1.35, 3.15);
+        const horizT = 1 - Math.pow(1 - t, 1.18);
+        this.bobberPos.x = THREE.MathUtils.lerp(this.castStart.x, this.castTarget.x, horizT);
+        this.bobberPos.z = THREE.MathUtils.lerp(this.castStart.z, this.castTarget.z, horizT);
+        this.bobberPos.y =
+          THREE.MathUtils.lerp(this.castStart.y, this.castTarget.y, t) +
+          4 * t * (1 - t) * arcHeight;
         this.bobberGroup.position.copy(this.bobberPos);
         this.updateFishingLine(this.bobberPos, 0.4, 0);
 
